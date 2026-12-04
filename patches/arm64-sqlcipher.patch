@@ -1,0 +1,25 @@
+diff --git a/Dockerfile b/Dockerfile
+index 177efb5..8f01696 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -30,6 +30,7 @@ RUN apt-get update && \
+         libpangocairo-1.0-0 libx11-6 libx11-xcb1 libxcomposite1 libxdamage1 \
+         libxext6 libxfixes3 libxi6 libxrandr2 libxrender1 libxss1 libxtst6 \
+         libatomic1 shared-mime-info desktop-file-utils stalonetray inotify-tools \
++        gcc pkg-config libsqlcipher-dev \
+         ffmpeg curl wget xclip xdotool wmctrl x11-utils x11-xserver-utils gnome-screenshot libgl1 \
+         python3.12 python3.12-venv python3.12-dev python3-tk
+ 
+diff --git a/requirements.txt b/requirements.txt
+index e7aec49..d3f0e31 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -21,7 +21,7 @@ mss==10.0.0
+ fuzzywuzzy==0.18.0
+ xmltodict==0.14.2
+ zstandard==0.23.0
+-sqlcipher3-binary==0.6.0
++sqlcipher3==0.6.5
+ rapidocr==3.2.0
+ python-Levenshtein==0.27.1
+ watchfiles==1.1.0

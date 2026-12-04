@@ -11,6 +11,14 @@ else
     git clone --depth 1 https://github.com/ChisBread/wechat-ai.git upstream
 fi
 
+# 1.5 应用 arm64 补丁：sqlcipher3-binary 无 aarch64 wheel，改用源码编译版
+#     上游代码本身支持 pysqlcipher3/sqlcipher3 双驱动探测，无需改业务代码
+if grep -q "sqlcipher3-binary" upstream/requirements.txt 2>/dev/null; then
+    git -C upstream apply ../patches/arm64-sqlcipher.patch \
+        || git -C upstream apply --3way ../patches/arm64-sqlcipher.patch
+    echo "[patch] 已应用 arm64-sqlcipher.patch"
+fi
+
 # 2. 构建 arm64 基础镜像（首次约 20-40 分钟，有 Docker 层缓存后很快）
 docker build -t wechat-ai-base:local upstream
 

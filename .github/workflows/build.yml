@@ -20,6 +20,13 @@ jobs:
       - name: Clone upstream
         run: git clone --depth 1 https://github.com/ChisBread/wechat-ai.git upstream
 
+      - name: Apply arm64 patch (sqlcipher3 source build)
+        run: |
+          if grep -q "sqlcipher3-binary" upstream/requirements.txt; then
+            git -C upstream apply ../patches/arm64-sqlcipher.patch || git -C upstream apply --3way ../patches/arm64-sqlcipher.patch
+            echo "[patch] applied arm64-sqlcipher.patch"
+          fi
+
       - uses: docker/setup-buildx-action@v3
 
       - name: Login to GHCR
