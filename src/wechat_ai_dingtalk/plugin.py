@@ -51,6 +51,9 @@ class DingTalkPushPluginConfig(BaseModel):
     role_b_name: str = ""      # B（对方）显示名；设置后仅 B 发言触发分析推送，其余只记上下文
     prompt_template: str = ""  # 自定义 prompt 模板；占位符 {{context}} {{message}} {{role_a}} {{role_b}}
 
+    # ---- 会话白名单 ----
+    chat_allowlist: List[str] = []  # 群ID/对话ID/显示名；留空 = 不过滤。管理台"会话列表"可一键填入
+
     # ---- LLM 分析（OpenAI 兼容接口；base_url 为空则只推原文）----
     llm_base_url: str = ""     # 例: http://host.docker.internal:11434/v1 (Ollama)
     llm_api_key: str = ""      # Ollama 填任意非空字符串即可
@@ -97,9 +100,11 @@ class DingTalkPushPlugin(Plugin):
 
     async def handle_message(self, context: PluginExcuteContext):
         rec = {"time": "", "sender": "", "target": "", "type": "", "content": "",
-               "action": "skipped", "detail": "", "role": "other"}
+               "action": "skipped", "detail": "", "role": "other", "chat_id": ""}
         try:
             message = context.get_message()
+            chat_id = (message.room.username if message.room else None) \
+                or (message.contact.username if message.contact else "") or ""
             rec.update({
                 "time": message.str_time,
                 "sender": message.real_sender_name or "",
@@ -107,10 +112,15 @@ class DingTalkPushPlugin(Plugin):
                 "type": message.type_name,
                 "content": str(message.parsed_content)[:300] if message.parsed_content else "",
                 "role": "self" if message.is_self else "other",
+                "chat_id": chat_id,
             })
             self.stats["seen"] += 1
 
-            if message.is_self:
+            # 会话白名单：留空不过滤；非空时只处理命中的会话（ID 或显示名均可）
+            allow = [s.strip() for s in self.get_plugin_config("chat_allowlist", []) if s.strip()]
+            if allow and chat_id not in allow and rec.get("target") not in allow:
+                rec["detail"] = "会话不在白名单"
+            elif message.is_self:
                 # 自己发出的消息：只记录为上下文，不推钉钉、不分析。
                 # 链条到 self-msg-plugin 仍会被拦截，写权限闸门不变。
                 rec["action"] = "self"

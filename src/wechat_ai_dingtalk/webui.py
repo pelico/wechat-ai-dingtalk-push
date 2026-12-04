@@ -43,6 +43,7 @@ class PluginWebUI:
         app.router.add_get("/", self._index)
         app.router.add_get("/api/status", self._status)
         app.router.add_get("/api/messages", self._messages)
+        app.router.add_get("/api/chats", self._chats)
         app.router.add_get("/api/config", self._get_config)
         app.router.add_post("/api/config", self._set_config)
         app.router.add_post("/api/test/push", self._test_push)
@@ -98,6 +99,23 @@ class PluginWebUI:
         items.reverse()  # 最新在前
         return web.json_response({"messages": items})
 
+    async def _chats(self, request):
+        if err := self._guard(request):
+            return err
+        # 从消息流水聚合出会话列表（ID/名称/条数/最近时间），供白名单一键填入
+        chats = {}
+        for rec in self.plugin.history:
+            cid = rec.get("chat_id") or rec.get("target") or ""
+            if not cid:
+                continue
+            c = chats.setdefault(cid, {"chat_id": cid, "name": rec.get("target") or "",
+                                       "count": 0, "last_time": ""})
+            c["count"] += 1
+            if rec.get("time"):
+                c["last_time"] = rec["time"]
+        items = sorted(chats.values(), key=lambda x: x["last_time"], reverse=True)
+        return web.json_response({"chats": items})
+
     async def _get_config(self, request):
         if err := self._guard(request):
             return err
@@ -108,9 +126,10 @@ class PluginWebUI:
             return err
         try:
             body = await request.json()
-            skip_types = body.get("skip_types")
-            if isinstance(skip_types, str):
-                body["skip_types"] = [s.strip() for s in skip_types.split(",") if s.strip()]
+            for list_field in ("skip_types", "chat_allowlist"):
+                value = body.get(list_field)
+                if isinstance(value, str):
+                    body[list_field] = [s.strip() for s in value.split(",") if s.strip()]
             validated = type(self.plugin.get_validated_plugin_config())(**body)
         except Exception as e:
             return web.json_response({"error": f"配置校验失败: {e}"}, status=400)
@@ -200,6 +219,9 @@ button.ghost{background:none;border:1px solid var(--line);color:var(--fg);border
     <div class="row"><div><label>LLM API Key（Ollama 随便填非空）</label><input type="password" id="llm_api_key"></div>
     <div><label>LLM 模型</label><input type="text" id="llm_model" placeholder="qwen3:8b"></div></div>
     <div class="row"><div><label>最短消息长度（低于此长度不推送）</label><input type="number" id="min_text_length"></div></div>
+    <label>会话白名单（群ID/对话ID/显示名，逗号分隔；留空=不过滤。从下面列表点选自动填入）</label>
+    <input type="text" id="chat_allowlist">
+    <div id="chat-list" class="hint" style="margin-top:6px;display:flex;flex-wrap:wrap;gap:6px"></div>
     <label>跳过的消息类型（逗号分隔中文名）</label><input type="text" id="skip_types">
     <label class="check"><input type="checkbox" id="include_chatrooms"> 推送群聊消息</label>
     <label class="check"><input type="checkbox" id="observer_mode"> 观察者模式（群聊分析对话，不生成给小号的回复建议）</label>
@@ -240,11 +262,17 @@ $('#webhook_url').value=c.webhook_url||'';$('#secret').value=c.secret||'';
 $('#llm_base_url').value=c.llm_base_url||'';$('#llm_api_key').value=c.llm_api_key||'';$('#llm_model').value=c.llm_model||'';$('#llm_timeout').value=c.llm_timeout||60;
 $('#min_text_length').value=c.min_text_length??2;$('#skip_types').value=(c.skip_types||[]).join(', ');
 $('#include_chatrooms').checked=!!c.include_chatrooms;$('#observer_mode').checked=!!c.observer_mode;
-$('#role_a_name').value=c.role_a_name||'';$('#role_b_name').value=c.role_b_name||'';$('#prompt_template').value=c.prompt_template||''}catch(e){}}
+$('#role_a_name').value=c.role_a_name||'';$('#role_b_name').value=c.role_b_name||'';$('#prompt_template').value=c.prompt_template||'';
+$('#chat_allowlist').value=(c.chat_allowlist||[]).join(', ');
+api('/api/chats').then(d=>{const el=$('#chat-list');
+el.innerHTML=(d.chats||[]).map(c=>`<button class="ghost" style="padding:4px 10px;font-size:12px" onclick="addAllow('${esc(c.chat_id)}')" title="${esc(c.chat_id)}">${esc(c.name)} (${c.count})</button>`).join('')||'暂无会话记录（收到消息后出现）'}).catch(()=>{})}catch(e){}}
+function addAllow(id){const el=$('#chat_allowlist');const cur=new Set(el.value.split(',').map(s=>s.trim()).filter(Boolean));
+cur.add(id);el.value=[...cur].join(', ')}
 async function saveCfg(){const body={webhook_url:$('#webhook_url').value.trim(),secret:$('#secret').value.trim(),
 llm_base_url:$('#llm_base_url').value.trim(),llm_api_key:$('#llm_api_key').value.trim(),llm_model:$('#llm_model').value.trim(),llm_timeout:+$('#llm_timeout').value||60,
 min_text_length:+$('#min_text_length').value||2,skip_types:$('#skip_types').value,include_chatrooms:$('#include_chatrooms').checked,observer_mode:$('#observer_mode').checked,
-role_a_name:$('#role_a_name').value.trim(),role_b_name:$('#role_b_name').value.trim(),prompt_template:$('#prompt_template').value};
+role_a_name:$('#role_a_name').value.trim(),role_b_name:$('#role_b_name').value.trim(),prompt_template:$('#prompt_template').value,
+chat_allowlist:$('#chat_allowlist').value};
 try{await api('/api/config',{method:'POST',body:JSON.stringify(body)});toast('已保存并热重载');loadStatus()}catch(e){toast(e.message,false)}}
 async function testPush(){try{const r=await api('/api/test/push',{method:'POST'});$('#test-result').textContent='推送: '+r.result;toast(r.result==='ok'?'测试消息已发到钉钉':r.result,false)}catch(e){toast(e.message,false)}}
 async function testLLM(){try{const r=await api('/api/test/llm',{method:'POST'});$('#test-result').textContent=r.error?('错误: '+r.error):('LLM 输出:\n'+r.result)}catch(e){toast(e.message,false)}}

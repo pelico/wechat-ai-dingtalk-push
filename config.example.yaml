@@ -119,6 +119,9 @@ plugins:
     # 管理台端口（宿主机访问 http://localhost:8200，token 用 WECHAT_AI_MCP_TOKEN）
     # 修改后需重启容器
     ui_port: 8200
+    # 会话白名单：群ID/对话ID/显示名均可；留空 = 不过滤
+    # 登录后管理台设置页会列出实际收到过消息的会话，点选自动填入
+    chat_allowlist: []
 
 openai:
   api_key: ""
