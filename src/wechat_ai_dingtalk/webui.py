@@ -128,7 +128,7 @@ class PluginWebUI:
             return err
         try:
             body = await request.json()
-            for list_field in ("skip_types", "chat_allowlist", "multi_roles"):
+            for list_field in ("skip_types", "chat_allowlist", "multi_roles", "trivial_extra"):
                 value = body.get(list_field)
                 if isinstance(value, str):
                     body[list_field] = [s.strip() for s in value.split(",") if s.strip()]
@@ -239,7 +239,7 @@ table{width:100%;border-collapse:collapse;font-size:13px}
 th{color:var(--dim);text-align:left;font-weight:500;padding:6px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
 td{padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top;word-break:break-all}
 .tag{font-size:11px;padding:1px 8px;border-radius:6px;white-space:nowrap}
-.tag.pushed{background:#052e16;color:var(--ok)}.tag.analyzed{background:#052e16;color:var(--ok)}.tag.skipped{background:#292524;color:var(--dim)}.tag.failed{background:#450a0a;color:var(--bad)}.tag.self{background:#0c2a4d;color:var(--acc)}
+.tag.pushed{background:#052e16;color:var(--ok)}.tag.analyzed{background:#052e16;color:var(--ok)}.tag.skipped{background:#292524;color:var(--dim)}.tag.failed{background:#450a0a;color:var(--bad)}.tag.self{background:#0c2a4d;color:var(--acc)}.tag.buffered{background:#312e81;color:#a5b4fc}.tag.trivial{background:#292524;color:var(--dim)}
 label{display:block;color:var(--dim);font-size:12px;margin:10px 0 4px}
 .card h3{font-size:14px;margin:0 0 6px;color:var(--acc)}
 .card{scroll-margin-top:12px}
@@ -277,6 +277,19 @@ button.ghost{background:none;border:1px solid var(--line);color:var(--fg);border
     <label>会话白名单（群ID/对话ID/显示名，逗号分隔；留空=不过滤。从下面列表点选自动填入）</label>
     <input type="text" id="chat_allowlist">
     <div id="chat-list" class="hint" style="margin-top:6px;display:flex;flex-wrap:wrap;gap:6px"></div>
+  </div>
+
+  <div class="card">
+    <h3>🔇 智能降噪（聚合推送）</h3>
+    <div class="row">
+      <div><label>聚合模式</label><select id="aggregation_mode" style="width:100%;background:var(--bg);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:8px 10px;font-size:13px"><option value="smart">智能聚合（推荐）</option><option value="fixed">固定静默窗</option><option value="off">关闭（每条立即分析）</option></select></div>
+      <div><label>静默等待（秒，smart/fixed 通用）</label><input type="number" id="aggregation_min_wait"></div>
+      <div><label>硬顶观察（秒，smart 专用）</label><input type="number" id="aggregation_max_wait"></div>
+    </div>
+    <label class="check"><input type="checkbox" id="skip_trivial"> 闲聊跳过（问候/语气词/纯表情只记上下文，不分析不推送）</label>
+    <label>额外闲聊正则（逗号分隔，对整条消息匹配）</label>
+    <input type="text" id="trivial_extra">
+    <div class="hint" style="margin-top:8px">智能聚合：安静时几秒内整批分析；对方连珠炮时延长观察至硬顶后一次分析完，避免争论被强行断句。分级推送由 familysql 完成（【无需回应】只推一行轻通知）。</div>
   </div>
 
   <div class="card">
@@ -338,7 +351,7 @@ $('#chips').innerHTML=`<div class="chip">运行 ${Math.floor(s.uptime_seconds/60
 <div class="chip">收到 <b>${s.total_seen}</b> · 分析 <b>${s.total_pushed}</b> · 跳过 <b>${s.total_skipped}</b> · 失败 <b>${s.total_failed}</b></div>`}catch(e){}}
 async function loadMsgs(){try{const d=await api('/api/messages?limit=200');const m=d.messages||[];
 $('#msg-count').textContent=`共 ${m.length} 条（内存保留最近 500 条）`;
-$('#msgs').innerHTML=m.length?m.map(x=>`<tr><td>${x.time||''}</td><td>${esc((x.target||'')+(x.role==='self'?' (我发出)':(x.sender&&x.sender!==x.target?' ← '+x.sender:'')))}</td><td>${x.type||''}</td><td>${esc((x.content||'').slice(0,120))}</td><td><span class="tag ${x.action}">${x.action==='pushed'||x.action==='analyzed'?'已分析':x.action==='failed'?'失败':x.action==='self'?'自己发送':'跳过'}</span>${x.detail?`<div class="hint">${esc(x.detail)}</div>`:''}</td></tr>`).join(''):'<tr><td colspan="5" class="empty">暂无消息</td></tr>'}catch(e){}}
+$('#msgs').innerHTML=m.length?m.map(x=>`<tr><td>${x.time||''}</td><td>${esc((x.target||'')+(x.role==='self'?' (我发出)':(x.sender&&x.sender!==x.target?' ← '+x.sender:'')))}</td><td>${x.type||''}</td><td>${esc((x.content||'').slice(0,120))}</td><td><span class="tag ${x.action}">${x.action==='pushed'||x.action==='analyzed'?'已分析':x.action==='buffered'?'聚合中':x.action==='trivial'?'闲聊':x.action==='failed'?'失败':x.action==='self'?'自己发送':'跳过'}</span>${x.detail?`<div class="hint">${esc(x.detail)}</div>`:''}</td></tr>`).join(''):'<tr><td colspan="5" class="empty">暂无消息</td></tr>'}catch(e){}}
 function esc(s){return (s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
 async function loadCfg(){try{const c=await api('/api/config');
 $('#min_text_length').value=c.min_text_length??2;$('#skip_types').value=(c.skip_types||[]).join(', ');
@@ -349,6 +362,11 @@ $('#familysql_url').value=c.familysql_url||'';$('#familysql_token').value=c.fami
 $('#familysql_history_limit').value=c.familysql_history_limit==null?10:c.familysql_history_limit;
 $('#familysql_auto_archive').checked=!!c.familysql_auto_archive;
 $('#chat_allowlist').value=(c.chat_allowlist||[]).join(', ');
+$('#aggregation_mode').value=c.aggregation_mode||'smart';
+$('#aggregation_min_wait').value=c.aggregation_min_wait==null?8:c.aggregation_min_wait;
+$('#aggregation_max_wait').value=c.aggregation_max_wait==null?90:c.aggregation_max_wait;
+$('#skip_trivial').checked=c.skip_trivial==null?true:!!c.skip_trivial;
+$('#trivial_extra').value=(c.trivial_extra||[]).join(', ');
 api('/api/chats').then(d=>{const el=$('#chat-list');
 el.innerHTML=(d.chats||[]).map(c=>`<span style="display:inline-flex;align-items:center;gap:4px;border:1px solid var(--line);border-radius:8px;padding:3px 8px">
 <button class="ghost" style="padding:2px 6px;font-size:12px;border:none" onclick="addAllow('${esc(c.chat_id)}')" title="加入白名单：${esc(c.chat_id)}">${esc(c.name)} (${c.count})</button>
@@ -373,6 +391,9 @@ async function saveCfg(){const body={
 min_text_length:+$('#min_text_length').value||2,skip_types:$('#skip_types').value,include_chatrooms:$('#include_chatrooms').checked,
 role_a_name:$('#role_a_name').value.trim(),role_b_name:$('#role_b_name').value.trim(),
 multi_roles:$('#multi_roles').value,chat_allowlist:$('#chat_allowlist').value,
+aggregation_mode:$('#aggregation_mode').value,aggregation_min_wait:+$('#aggregation_min_wait').value||8,
+aggregation_max_wait:+$('#aggregation_max_wait').value||90,skip_trivial:$('#skip_trivial').checked,
+trivial_extra:$('#trivial_extra').value,
 familysql_url:$('#familysql_url').value.trim(),familysql_token:$('#familysql_token').value.trim(),
 familysql_auto_archive:$('#familysql_auto_archive').checked,familysql_history_limit:+$('#familysql_history_limit').value||0};
 try{await api('/api/config',{method:'POST',body:JSON.stringify(body)});toast('已保存并热重载');loadStatus()}catch(e){toast(e.message,false)}}

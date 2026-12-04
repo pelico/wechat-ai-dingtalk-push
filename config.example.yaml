@@ -106,25 +106,30 @@ plugins:
   dingtalk-push-plugin:
     enabled: true
     priority: 1500
-    # ==== 钉钉群机器人（填你的 webhook；安全设置建议"加签"）====
-    webhook_url: ""
-    secret: ""
     # ==== 过滤 ====
     include_chatrooms: false
     min_text_length: 2
-    # ==== LLM 分析（OpenAI 兼容接口；base_url 为空则只推原文）====
-    # 本地 Ollama 示例: http://host.docker.internal:11434/v1 + qwen3:8b
-    llm_base_url: ""
-    llm_api_key: ""
-    llm_model: ""
-    llm_timeout: 60
+    # ---- 智能降噪 ----
+    # 闲聊跳过：问候/语气词/纯表情只记上下文，不分析不推送；trivial_extra 为额外正则（整条 fullmatch）
+    skip_trivial: true
+    trivial_extra: []
+    # 聚合模式：smart=自适应聚合（静默快速出批次，对方连珠炮时顺延观察至硬顶后整批分析）
+    #          fixed=固定静默窗（每条新消息重置计时） off=每条立即分析
+    aggregation_mode: smart
+    aggregation_min_wait: 8
+    aggregation_max_wait: 90
     # 管理台端口（宿主机访问 http://localhost:8200，token 用 WECHAT_AI_MCP_TOKEN）
     # 修改后需重启容器
     ui_port: 8200
     # 会话白名单：群ID/对话ID/显示名均可；留空 = 不过滤
     # 登录后管理台设置页会列出实际收到过消息的会话，点选自动填入
     chat_allowlist: []
-    # ---- familysql 集成（长期跟踪）----
+    # ---- 角色绑定（分析触发用）----
+    # role_b_name 设置后仅 B 发言触发；multi_roles 多方名册（如 [妻子, 孩子]）；与 B 二选一
+    role_a_name: ""
+    role_b_name: ""
+    multi_roles: []
+    # ---- familysql 集成（AI 分析与钉钉推送出口统一在 familysql）----
     # url 例：http://host.docker.internal:18080（familysql 跑在本机另一容器时）
     # 自动投递的事实候选 status=raw，需在 familysql 审核入库；severity_self 永不自动填写
     familysql_url: ""

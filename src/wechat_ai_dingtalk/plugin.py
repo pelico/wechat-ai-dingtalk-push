@@ -9,6 +9,7 @@
 
 import asyncio
 import logging
+import re
 import time
 from collections import deque
 from datetime import datetime
@@ -49,6 +50,13 @@ class DingTalkPushPluginConfig(BaseModel):
     # ---- 会话白名单 ----
     chat_allowlist: List[str] = []  # 群ID/对话ID/显示名；留空 = 不过滤。管理台"会话列表"可一键填入
 
+    # ---- 智能降噪 ----
+    skip_trivial: bool = True          # 问候/语气词/纯表情：只记上下文，不分析不推送
+    trivial_extra: List[str] = []      # 额外闲聊正则（对整条消息 fullmatch，逗号分隔）
+    aggregation_mode: str = "smart"    # smart=自适应聚合 / fixed=固定静默窗 / off=每条立即分析
+    aggregation_min_wait: int = 8      # 静默等待秒数（smart/fixed 通用）
+    aggregation_max_wait: int = 90     # smart 硬顶：对方连珠炮时最长观察时长，到点整批分析
+
     # ---- familysql 集成（长期跟踪）----
     familysql_url: str = ""                # 例 http://host.docker.internal:18080；留空=关闭集成
     familysql_token: str = ""              # familysql 的 APP_TOKEN（未设置则不传）
@@ -75,6 +83,8 @@ class DingTalkPushPlugin(Plugin):
         # 消息流水（管理台展示 + LLM 上下文）：内存 ring buffer，最近 500 条
         self.history = deque(maxlen=500)
         self.stats = {"seen": 0, "pushed": 0, "skipped": 0, "failed": 0}
+        # 智能降噪：每会话聚合批次 {chat_id: {msgs, started, last, task}}
+        self._bursts = {}
         # 启动管理台（独立 daemon 线程，端口改配置需重启容器）
         PluginWebUI(self, int(self.get_plugin_config("ui_port", 8200))).start()
 
@@ -120,6 +130,10 @@ class DingTalkPushPlugin(Plugin):
                 # 链条到 self-msg-plugin 仍会被拦截，写权限闸门不变。
                 rec["action"] = "self"
                 rec["detail"] = "自己发送，已记为上下文"
+                # 自己还在连续回复时刷新会话活跃时间，避免批次在争论中途被火化
+                b = self._bursts.get(chat_id)
+                if b:
+                    b["last"] = time.time()
             elif message.is_chatroom and not self.get_plugin_config("include_chatrooms", False):
                 rec["detail"] = "群聊未开启推送"
             else:
@@ -129,33 +143,40 @@ class DingTalkPushPlugin(Plugin):
                     rec["detail"] = f"类型过滤: {message.type_name}"
                 else:
                     content = message.parsed_content
-                    if not isinstance(content, str) or len(content.strip()) < self.get_plugin_config("min_text_length", 2):
+                    text = content.strip() if isinstance(content, str) else ""
+                    if len(text) < self.get_plugin_config("min_text_length", 2):
                         rec["detail"] = "长度过滤"
+                    elif self.get_plugin_config("skip_trivial", True) and self._is_trivial(text):
+                        rec["action"] = "trivial"
+                        rec["detail"] = "闲聊跳过（已记上下文）"
+                        self.stats["skipped"] += 1
+                        b = self._bursts.get(chat_id)
+                        if b:
+                            b["last"] = time.time()
                     else:
-                        # 触发控制：设置了 B → 仅 B 发言触发；设置了多方名册 → 名册成员发言触发
-                        sender = message.real_sender_name or ""
-                        b_name = self.get_plugin_config("role_b_name", "")
-                        multi_roles = [r.strip() for r in self.get_plugin_config("multi_roles", []) if r.strip()]
-                        if b_name:
-                            triggered = sender == b_name
-                            not_triggered_hint = f"非 B（{b_name}）发言，仅记上下文"
-                        elif multi_roles:
-                            triggered = sender in multi_roles
-                            not_triggered_hint = "不在分析名册，仅记上下文"
-                        else:
-                            triggered = True
-                            not_triggered_hint = ""
-                        if not triggered:
-                            rec["detail"] = not_triggered_hint
-                        else:
-                            # 投递 familysql 分析：分析与钉钉推送出口都在 familysql 侧完成。
-                            # 放线程池避免阻塞消息链
-                            fs_url = self.get_plugin_config("familysql_url", "").strip()
-                            if fs_url:
+                        mode = self.get_plugin_config("aggregation_mode", "smart")
+                        fs_url = self.get_plugin_config("familysql_url", "").strip()
+                        if mode == "off" or not fs_url:
+                            # 立即路径（旧行为）：触发控制 → 投递分析
+                            sender = message.real_sender_name or ""
+                            b_name = self.get_plugin_config("role_b_name", "")
+                            multi_roles = [r.strip() for r in self.get_plugin_config("multi_roles", []) if r.strip()]
+                            if b_name:
+                                triggered = sender == b_name
+                                not_triggered_hint = f"非 B（{b_name}）发言，仅记上下文"
+                            elif multi_roles:
+                                triggered = sender in multi_roles
+                                not_triggered_hint = "不在分析名册，仅记上下文"
+                            else:
+                                triggered = True
+                                not_triggered_hint = ""
+                            if not triggered:
+                                rec["detail"] = not_triggered_hint
+                            elif fs_url:
                                 try:
                                     await asyncio.to_thread(
                                         self.analyze_via_familysql,
-                                        sender, content, message.target or "", chat_id,
+                                        sender, text, message.target or "", chat_id,
                                     )
                                     rec["action"] = "analyzed"
                                     self.stats["pushed"] += 1
@@ -167,12 +188,15 @@ class DingTalkPushPlugin(Plugin):
                                 rec["detail"] = "familysql 未配置，仅记录"
                                 self.stats["skipped"] += 1
                             # familysql 事实候选投递（status=raw，人工审核入库）
-                            if fs_url and self.get_plugin_config("familysql_auto_archive", False):
+                            if fs_url and triggered and self.get_plugin_config("familysql_auto_archive", False):
                                 await asyncio.to_thread(
                                     self.archive_to_familysql,
-                                    message.real_sender_name or "", message.target or "", content,
+                                    message.real_sender_name or "", message.target or "", text,
                                     message.create_time,
                                 )
+                        else:
+                            # 聚合路径：先缓冲，静默/硬顶后整批分析（见 _buffer_message）
+                            self._buffer_message(rec, chat_id, message, text)
         except Exception as e:
             # 关键：插件自身异常绝不抛出，避免中断消息链
             rec["action"] = "failed"
@@ -182,6 +206,133 @@ class DingTalkPushPlugin(Plugin):
             context.add_error(self.get_plugin_name(), str(e))
         finally:
             self.history.append(rec)
+
+    # ---------- 智能降噪：闲聊跳过 + 自适应聚合 ----------
+
+    _TRIVIAL_RE = re.compile(
+        r"(早上+(好)?|中午好|下午+(好)?|晚上+(好)?|早安|午安|晚安|夜安)[呀啊哈~！。？?，、]?"
+        r"|你?好[呀啊哈~！。？?，、]?"
+        r"|哈喽+|hello+|hi+|hey+|嗨+[~！。？?，、]?"
+        r"|[嗯哦噢喔欸诶呃哎呀]+[~！。？?，、]?"
+        r"|好[的的滴呀呀嘞耶嘛啊哦噢嗯]?[~！。？?，、]?"
+        r"|ok+(ay|kk|k)?|okay|收到|明白|了解|知道了?|要得|成|行+|中"
+        r"|[哈呵嘿]+[哈呵嘿~！。]*|嘻嘻|嘿嘿|hhh+|233+|6+"
+        r"|拜拜+|bye+|回聊|下次见",
+        re.IGNORECASE,
+    )
+    # 纯符号/emoji/空白（中文字符算 \w，不会被此规则误伤）
+    _SYMBOL_ONLY_RE = re.compile(r"[\W_\s]+")
+
+    def _is_trivial(self, text: str) -> bool:
+        t = (text or "").strip()
+        if not t:
+            return True
+        if self._SYMBOL_ONLY_RE.fullmatch(t):
+            return True
+        if self._TRIVIAL_RE.fullmatch(t):
+            return True
+        for extra in self.get_plugin_config("trivial_extra", []) or []:
+            try:
+                if re.fullmatch(str(extra).strip(), t, re.IGNORECASE):
+                    return True
+            except re.error:
+                continue
+        return False
+
+    def _buffer_message(self, rec, chat_id, message, text):
+        """聚合路径：消息先入批次缓冲，静默/硬顶后整批分析。
+        smart：计时器只在批次开始时启动一次，火化时若仍在活跃交流则顺延（硬顶 max_wait），
+        避免争论被强行断句；fixed：每条新消息重置静默计时。"""
+        mode = self.get_plugin_config("aggregation_mode", "smart")
+        min_wait = max(1, int(self.get_plugin_config("aggregation_min_wait", 8)))
+        max_wait = max(min_wait, int(self.get_plugin_config("aggregation_max_wait", 90)))
+        now = time.time()
+        burst = self._bursts.get(chat_id)
+        if burst is None:
+            burst = {"msgs": [], "started": now, "last": now, "task": None}
+            self._bursts[chat_id] = burst
+        burst["msgs"].append({
+            "rec": rec, "sender": message.real_sender_name or "",
+            "text": text, "target": message.target or "",
+            "create_time": message.create_time, "is_self": bool(message.is_self),
+        })
+        burst["last"] = now
+        rec["action"] = "buffered"
+        rec["detail"] = f"聚合批次中（{mode}模式，{len(burst['msgs'])}条）"
+        if burst["task"] is not None:
+            if mode == "fixed":
+                burst["task"].cancel()
+                burst["task"] = None
+            else:
+                return  # smart：等待既有计时器在火化时决策
+        burst["task"] = asyncio.get_running_loop().create_task(
+            self._flush_later(chat_id, min_wait, max_wait))
+
+    async def _flush_later(self, chat_id, min_wait, max_wait):
+        """聚合计时器：静默 >= min_wait 或批次时长 >= max_wait 时整批分析。
+        热聊期间每次火化都顺延观察，硬顶保证争论最多每 max_wait 秒出一次完整分析。"""
+        delay = min_wait
+        try:
+            while True:
+                await asyncio.sleep(delay)
+                burst = self._bursts.get(chat_id)
+                if not burst:
+                    return
+                now = time.time()
+                if now - burst["last"] >= min_wait or now - burst["started"] >= max_wait:
+                    return await self._flush_burst(chat_id)
+                delay = max(1.0, min_wait)
+        except asyncio.CancelledError:
+            pass  # fixed 模式重置计时 / 插件重载
+
+    def _trigger_side(self, sender: str) -> bool:
+        b_name = self.get_plugin_config("role_b_name", "")
+        multi_roles = [r.strip() for r in self.get_plugin_config("multi_roles", []) if r.strip()]
+        if b_name:
+            return sender == b_name
+        if multi_roles:
+            return sender in multi_roles
+        return True  # 未绑角色：所有对方消息都触发
+
+    async def _flush_burst(self, chat_id):
+        burst = self._bursts.pop(chat_id, None)
+        if not burst:
+            return
+        msgs = burst["msgs"]
+        non_self = [m for m in msgs if not m["is_self"]]
+        trig = [m for m in non_self if self._trigger_side(m["sender"])]
+        fs_url = self.get_plugin_config("familysql_url", "").strip()
+        target = msgs[-1]["target"]
+        try:
+            if not trig:
+                for m in msgs:
+                    m["rec"]["detail"] = "批次内无触发者，仅记上下文"
+                self.stats["skipped"] += len(non_self)
+            elif not fs_url:
+                for m in msgs:
+                    m["rec"]["action"] = "skipped"
+                    m["rec"]["detail"] = "familysql 未配置，仅记录"
+                self.stats["skipped"] += len(non_self)
+            else:
+                # recent_context 已含批次全部消息（history 在 finally 即时追加）
+                await asyncio.to_thread(self.analyze_messages, target, chat_id)
+                for m in msgs:
+                    m["rec"]["action"] = "analyzed"
+                    m["rec"]["detail"] = f"聚合批次({len(non_self)}条)分析完成"
+                self.stats["pushed"] += len(trig)
+                self.logger.info(f"聚合批次分析完成: {target} ({len(non_self)}条)")
+                if self.get_plugin_config("familysql_auto_archive", False):
+                    for m in trig:
+                        await asyncio.to_thread(
+                            self.archive_to_familysql, m["sender"], m["target"],
+                            m["text"], m["create_time"],
+                        )
+        except Exception as e:
+            for m in msgs:
+                m["rec"]["action"] = "failed"
+                m["rec"]["detail"] = f"familysql 分析失败: {e}"
+            self.stats["failed"] += 1
+            self.logger.error(f"聚合批次分析失败: {e}", exc_info=True)
 
     # ---------- LLM ----------
 
@@ -198,7 +349,7 @@ class DingTalkPushPlugin(Plugin):
         for rec in self.history:
             is_relevant = (
                 rec.get("role") == "self"
-                or rec.get("action") in ("pushed", "analyzed")
+                or rec.get("action") in ("pushed", "analyzed", "buffered", "trivial")
                 or rec.get("detail") == "familysql 未配置，仅记录"
             )
             if not is_relevant or rec.get("action") == "failed":
@@ -223,18 +374,29 @@ class DingTalkPushPlugin(Plugin):
         return lines[-limit:]
 
     def analyze_via_familysql(self, sender: str, content: str, target: str, chat_key: str = "") -> str:
-        """调用 familysql live_reply 自动分析：近期对话 + 触发消息 + 长期事实 → 分析文本。
+        """立即模式：近期对话 + 触发消息 → familysql live_reply 分析。"""
+        messages = self._context_messages(target)
+        messages.append({"who": sender or "对方", "text": content})
+        return self._post_live(messages, target, chat_key)
+
+    def analyze_messages(self, target: str, chat_key: str = "") -> str:
+        """聚合模式：recent_context 已含整个批次，按时间顺序直接投递。"""
+        return self._post_live(self._context_messages(target), target, chat_key)
+
+    def _context_messages(self, target: str) -> List[dict]:
+        messages = []
+        for line in self.recent_context(target):
+            who, _, text = line.partition(": ")
+            messages.append({"who": who.strip(), "text": text.strip()})
+        return messages
+
+    def _post_live(self, messages: List[dict], target: str, chat_key: str = "") -> str:
+        """投递 familysql live_reply：分析与钉钉推送出口都在 familysql 侧完成。
         prompt 与 LLM 配置都在 familysql 侧管理（mode_prompts / llm_profiles），
         chat_key 命中 familysql 的对话背景时自动叠加专属背景。"""
         url = self.get_plugin_config("familysql_url", "").strip().rstrip("/")
         if not url:
             return ""
-        # 近期对话（触发消息作为最后一条）
-        messages = []
-        for line in self.recent_context(target):
-            who, _, text = line.partition(": ")
-            messages.append({"who": who.strip(), "text": text.strip()})
-        messages.append({"who": sender or "对方", "text": content})
         # 长期事实（人工确认过的，familysql 的核心资产）
         facts = self.fetch_familysql_context()
         body = {
