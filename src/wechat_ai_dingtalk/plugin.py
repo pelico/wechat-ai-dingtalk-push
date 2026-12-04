@@ -42,9 +42,14 @@ class DingTalkPushPluginConfig(BaseModel):
 
     # ---- 推送过滤 ----
     include_chatrooms: bool = False   # 是否推送群聊消息
-    observer_mode: bool = False       # 观察者模式：群聊里分析"其他成员之间的对话"，不生成针对我的回复建议
+    observer_mode: bool = False       # 观察者模式：群聊里分析对话，不生成针对小号的回复建议
     min_text_length: int = 2          # 短于该长度的消息不推送（"嗯""哦"级别）
     skip_types: List[str] = ["表情包", "音视频通话", "系统消息", "拍一拍"]
+
+    # ---- 角色绑定（观察者/助答模式用）----
+    role_a_name: str = ""      # A（我方）显示名；A 用小号发言时留空，自动按 self 识别
+    role_b_name: str = ""      # B（对方）显示名；设置后仅 B 发言触发分析推送，其余只记上下文
+    prompt_template: str = ""  # 自定义 prompt 模板；占位符 {{context}} {{message}} {{role_a}} {{role_b}}
 
     # ---- LLM 分析（OpenAI 兼容接口；base_url 为空则只推原文）----
     llm_base_url: str = ""     # 例: http://host.docker.internal:11434/v1 (Ollama)
@@ -122,31 +127,36 @@ class DingTalkPushPlugin(Plugin):
                     if not isinstance(content, str) or len(content.strip()) < self.get_plugin_config("min_text_length", 2):
                         rec["detail"] = "长度过滤"
                     else:
-                        # LLM 分析放线程池，避免阻塞消息链；带上最近对话上下文
-                        analysis = ""
-                        llm_base_url = self.get_plugin_config("llm_base_url", "")
-                        llm_model = self.get_plugin_config("llm_model", "")
-                        if llm_base_url and llm_model:
-                            context_lines = self.recent_context(message.target or "")
-                            observer = message.is_chatroom and self.get_plugin_config("observer_mode", False)
-                            analysis = await asyncio.to_thread(
-                                self.llm_analyze, content, llm_base_url, llm_model, context_lines, observer
-                            )
-                        result = await asyncio.to_thread(
-                            self.push_message, message.real_sender_name, message.target,
-                            message.type_name, content, analysis,
-                        )
-                        if result == "ok":
-                            rec["action"] = "pushed"
-                            self.stats["pushed"] += 1
-                        elif result == "not_configured":
-                            rec["action"] = "skipped"
-                            rec["detail"] = "webhook 未配置，仅记录"
-                            self.stats["skipped"] += 1
+                        # 角色绑定：设置了 B 之后，只有 B 的发言触发分析推送
+                        b_name = self.get_plugin_config("role_b_name", "")
+                        if b_name and (message.real_sender_name or "") != b_name:
+                            rec["detail"] = f"非 B（{b_name}）发言，仅记上下文"
                         else:
-                            rec["action"] = "failed"
-                            rec["detail"] = result
-                            self.stats["failed"] += 1
+                            # LLM 分析放线程池，避免阻塞消息链；带上最近对话上下文
+                            analysis = ""
+                            llm_base_url = self.get_plugin_config("llm_base_url", "")
+                            llm_model = self.get_plugin_config("llm_model", "")
+                            if llm_base_url and llm_model:
+                                context_lines = self.recent_context(message.target or "")
+                                observer = message.is_chatroom and self.get_plugin_config("observer_mode", False)
+                                analysis = await asyncio.to_thread(
+                                    self.llm_analyze, content, llm_base_url, llm_model, context_lines, observer
+                                )
+                            result = await asyncio.to_thread(
+                                self.push_message, message.real_sender_name, message.target,
+                                message.type_name, content, analysis,
+                            )
+                            if result == "ok":
+                                rec["action"] = "pushed"
+                                self.stats["pushed"] += 1
+                            elif result == "not_configured":
+                                rec["action"] = "skipped"
+                                rec["detail"] = "webhook 未配置，仅记录"
+                                self.stats["skipped"] += 1
+                            else:
+                                rec["action"] = "failed"
+                                rec["detail"] = result
+                                self.stats["failed"] += 1
         except Exception as e:
             # 关键：插件自身异常绝不抛出，避免中断消息链
             rec["action"] = "failed"
@@ -160,7 +170,10 @@ class DingTalkPushPlugin(Plugin):
     # ---------- LLM ----------
 
     def recent_context(self, target: str, limit: int = 10) -> List[str]:
-        """取同一会话最近的双向对话（含自己的回复），按时间顺序返回。"""
+        """取同一会话最近的双向对话（含自己的回复），按时间顺序返回。
+        配置了 A/B 角色后，只保留 A/B 的发言并用角色标签标注。"""
+        a_name = self.get_plugin_config("role_a_name", "")
+        b_name = self.get_plugin_config("role_b_name", "")
         lines = []
         for rec in self.history:
             is_relevant = (
@@ -174,18 +187,51 @@ class DingTalkPushPlugin(Plugin):
                 continue
             if target and rec.get("target") != target:
                 continue
-            who = "我" if rec.get("role") == "self" else (rec.get("sender") or "对方")
+            sender = rec.get("sender") or ""
+            if rec.get("role") == "self" or (a_name and sender == a_name):
+                who = "A(我)"
+            elif b_name and sender == b_name:
+                who = "B(对方)"
+            else:
+                who = sender or "对方"
+                if a_name or b_name:
+                    # 角色绑定模式下，第三方发言不进上下文
+                    continue
             lines.append(f"{who}: {(rec.get('content') or '')[:100]}")
         return lines[-limit:]
 
     def llm_analyze(self, content: str, base_url: str, model: str, context_lines: List[str] = None,
                     observer: bool = False) -> str:
         api_key = self.get_plugin_config("llm_api_key", "") or "empty"
+        a_label = self.get_plugin_config("role_a_name", "") or "我方"
+        b_label = self.get_plugin_config("role_b_name", "") or "对方"
         context_block = ""
         if context_lines:
-            context_block = "最近对话记录（『我』是自己发的，其他人是对方发的）：\n" + "\n".join(context_lines) + "\n\n"
-        if observer:
-            # 观察者模式：分析群里其他成员之间的对话动态
+            context_block = "最近对话记录：\n" + "\n".join(context_lines) + "\n\n"
+
+        # 自定义模板优先；占位符 {{context}} {{message}} {{role_a}} {{role_b}}
+        template = self.get_plugin_config("prompt_template", "")
+        if template.strip():
+            return self._chat_llm(
+                template.replace("{{context}}", context_block)
+                        .replace("{{message}}", content)
+                        .replace("{{role_a}}", a_label)
+                        .replace("{{role_b}}", b_label),
+                base_url, model, api_key,
+            )
+
+        has_roles = bool(self.get_plugin_config("role_b_name", ""))
+        if observer and has_roles:
+            # 助答模式：帮 A（我方）回复 B（对方）
+            task = (
+                f"你是对话分析助手。『{a_label}』是我方，『{b_label}』是对方。"
+                "根据对话记录分析下面这条最新消息，输出：\n"
+                f"1. {b_label} 的意图与情绪（50字内）\n"
+                f"2. 给 {a_label} 的回复建议（3条不同风格，每条不超过30字）\n"
+                "格式：【意图】...\\n【建议1】...\\n【建议2】...\\n【建议3】...\n\n"
+            )
+        elif observer:
+            # 通用观察模式：分析群里其他成员之间的对话动态
             task = (
                 "你是对话观察分析助手。以下是群聊中其他成员的对话记录，请客观分析这些人之间的沟通：\n"
                 "1. 对话态势（谁主导、各自立场与情绪，60字内）\n"
@@ -200,11 +246,9 @@ class DingTalkPushPlugin(Plugin):
                 "2. 回复建议（3条不同风格，每条不超过30字）\n"
                 "格式：【心态】...\\n【建议1】...\\n【建议2】...\\n【建议3】...\n\n"
             )
-        prompt = (
-            task
-            + context_block
-            + f'最新收到的消息："{content}"'
-        )
+        return self._chat_llm(task + context_block + f'最新收到的消息："{content}"', base_url, model, api_key)
+
+    def _chat_llm(self, prompt: str, base_url: str, model: str, api_key: str) -> str:
         try:
             resp = self._session.post(
                 f"{base_url.rstrip('/')}/chat/completions",
