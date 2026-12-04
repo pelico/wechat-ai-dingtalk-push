@@ -1,61 +1,107 @@
 # wechat-ai-dingtalk-push
 
-[ChisBread/wechat-ai](https://github.com/ChisBread/wechat-ai) 的只读扩展：钉钉推送 + LLM 分析插件。
+[ChisBread/wechat-ai](https://github.com/ChisBread/wechat-ai) 的只读扩展 +familysql 家庭事实库桥接插件。
 
-定制层与上游完全解耦——本仓库只包含插件源码和一层薄 Docker 叠加，上游更新后重新构建即可继承全部修复。
+定制层与上游完全解耦——本仓库只包含插件源码、一层薄 Docker 叠加和两个补丁，上游更新后重新构建即可继承全部修复。
 
-## 原则
+## 架构（hub-and-spoke）
 
-- **只读**：插件只消费消息事件，绝不调用 RPA 写操作；容器默认 `WECHAT_AI_MCP_WRITE_ENABLED=false`
-- **旁路**：AI 分析结果只推送到钉钉，永不回流微信输入框
+```
+微信官方客户端（小号，只读姿态）
+  └─ wechat-ai（上游，只读 DB 读消息）
+       └─ dingtalk-push-plugin（本仓库，纯桥）
+            ├─ 过滤：白名单/类型/长度/闲聊跳过
+            ├─ 智能聚合：静默 8s 出批次，争论顺延至硬顶 90s 整批分析
+            ├─ 分级归档：LLM 判【无需回应】跳过 + 批次合并为 1 条候选 + 归档白名单
+            └─ 投递 familysql ──→ 分析（提示词/LLM 在 familysql 管理）
+                                   ├─ 钉钉推送：即时建议 /【无需回应】一行轻通知
+                                   ├─ 事实候选（status=raw）→ 人工审核入库
+                                   └─ 每周家庭动态周报
+```
+
+## 原则（红线）
+
+- **只读**：插件只消费消息，绝不调用 RPA 写操作；容器默认 `WECHAT_AI_MCP_WRITE_ENABLED=false` / `ADMIN_ENABLED=false`
+- **旁路**：AI 建议只进钉钉，永不回流微信输入框
 - **内网**：所有端口绑定 `127.0.0.1`，不暴露公网
+- **人审**：事实入库必经 familysql 审核，AI 不代填 severity_self
 
-## 使用
-
-### 方式一：用 CI 产物（推荐）
-
-push 到 GitHub 后 Actions 自动构建 arm64 镜像并发布到 GHCR，部署只需：
+## 换设备恢复步骤（Runbook）
 
 ```bash
-cp .env.example .env   # 填好密码/token（或跑 build.sh 自动生成）
-cp config.example.yaml config/config.yaml
-# 填好 config/config.yaml 里 plugins.dingtalk-push-plugin 的 webhook_url / llm_* 配置
-IMAGE=ghcr.io/<owner>/wechat-ai-dingtalk:latest docker compose up -d
+git clone https://github.com/pelico/wechat-ai-dingtalk-push.git
+cd wechat-ai-dingtalk-push
+./build.sh          # 自动生成 .env（随机凭据）→ 本地构建 arm64 → compose up
+# 或 CI 产物路径：
+cp .env.example .env   # 或用 build.sh 生成
+IMAGE=ghcr.io/pelico/wechat-ai-dingtalk:latest docker compose pull && \
+IMAGE=ghcr.io/pelico/wechat-ai-dingtalk:latest docker compose up -d
 ```
 
-### 方式二：本地构建
+登录态在 `./config` 卷里（跟随目录走，拷贝目录 = 免扫码迁移）。新设备首次启动后浏览器 `https://localhost:3101` 扫码登录小号。
 
-```bash
-./build.sh
-```
+### 换设备 Checklist
 
-首次启动后：
+- [ ] `build.sh` 或 CI 镜像跑通（Apple Silicon 必须本地构建或用本仓库 CI 的 arm64 产物，**ghcr 上游只有 amd64**）
+- [ ] 两个补丁自动应用成功（build.sh 输出里有 `[patch] 已应用 ...`）
+- [ ] familysql 另行部署（见 pelico/familysql 仓库），插件 config 里 `familysql_url: http://host.docker.internal:18080`
+- [ ] 钉钉 webhook：插件侧已移除，统一配在 familysql（compose env `FAMILYSQL_NOTIFY_WEBHOOK/SECRET` 或 familysql UI 设置页）
+- [ ] 管理台 `http://localhost:8200`：白名单/角色/聚合参数按需重配（config/config.yaml 会随目录走，拷贝迁移可免）
 
-1. 浏览器打开 `https://localhost:3101`（Selkies 远程桌面），扫码登录微信
-2. 管理台 `http://localhost:8100/dashboard` 确认数据库可用、插件已加载
-3. 钉钉群里创建自定义机器人（安全设置选"加签"），把 webhook 和密钥填入 `config/config.yaml` 的 `plugins.dingtalk-push-plugin` 段
+## 对上游的改动记录（patches/）
 
-## 插件行为
+| 补丁 | 问题 | 方案 | 幂等性 |
+|---|---|---|---|
+| `arm64-sqlcipher.patch` | `sqlcipher3-binary` 无 arm64 Linux wheel，pip 装不上 | Dockerfile 装编译依赖 + 改 requirements 用源码构建 | build.sh 先 grep `sqlcipher3-binary`，已应用则跳过 |
+| `window-init-gate.patch` | 登录等待期 bot 每 3s 截屏做视觉找窗口，CPU 热点（纯读模式完全不需要它，消息走 DB） | bot.py 加 `WECHAT_AI_WINDOW_INIT` 开关，compose 里置 `0` | build.sh 先 grep `WECHAT_AI_WINDOW_INIT`，已应用则跳过 |
 
-每收到一条他人消息：过滤（跳过自己/系统消息/拍一拍/表情包/短消息/群聊可选）→ 可选 LLM 分析（OpenAI 兼容接口，支持 Ollama 本地模型）→ 钉钉 markdown 推送（心态分析 + 3 条回复建议）。LLM 未配置或失败时降级为只推原文。
+补丁应用失败（上游结构大改）时 build.sh 打警告但继续构建——此时读上游 diff 手动合入。上游 `git pull` 后工作树不干净是正常状态（补丁留在树里）。
 
-配置见 `config.example.yaml` 的 `plugins.dingtalk-push-plugin` 段，支持热重载。
+## config 相对上游的偏离（config.example.yaml 有注释）
+
+| 键 | 上游默认 | 我们 | 原因 |
+|---|---|---|---|
+| `database.key_retry_interval` | 10 | **60** | 登录前恢复循环每 10s 全量扫微信进程内存找密钥 = 周期性 CPU 尖峰；60s 降为 1/6，登录后无影响 |
+| `visual_message.enabled` | true | **false** | DB 可用时不启用视觉兜底读消息，省 CPU |
+| `WECHAT_AI_WINDOW_INIT`（env） | 1 | **0** | 见上表补丁 |
+| 端口 | 0.0.0.0 | **127.0.0.1** | 不暴露局域网/公网 |
+| `rpa.*` / 写开关 | — | 不动 | 只读姿态，写能力物理关闭 |
+
+## 脚本
+
+| 脚本 | 作用 | 影响微信进程 |
+|---|---|---|
+| `build.sh` | pull 上游 → 应用补丁 → 本地构建 arm64 基座+插件 → compose up | **重启**（静默重连，登录态在卷里） |
+| `debug.sh` | 只重装插件包 + pkill bot（上游 start-bot.sh 崩溃自拉）→ 管理台重启 | **不动**（10 秒级热重载） |
+
+日常调试用 `debug.sh`；只有上游更新/补丁变更才 `build.sh`。
+
+## 踩坑记录（血泪经验）
+
+1. **CPU 诊断假象**：`docker top` 的 %CPU 是进程生命周期累计平均，bot 启动加载 OCR/YOLO 模型会把数字抬高到 30%+；看真实开销要进容器 `top -b` 或 `docker stats` 瞬时值 + `py-spy dump` 看线程是否 idle
+2. **空闲 CPU 构成**：selkies（有浏览器连着 3101 时 10-18%）+ Xvfb；**不开串流页面会自动降到 1-2%**。挂机时关掉 3101 标签页
+3. **登录前尖峰**：`Database still unavailable` 日志 = 恢复循环在扫内存找密钥，属正常，被 key_retry_interval=60 压制；扫码登录后循环自动退出
+4. **LLM profile 顺位**：familysql live API 取**第一个激活**的 profile（ORDER BY id）；多个激活时坏模型排前面 = 全链路 502。**保持只有一个激活**
+5. **钉钉限流**：familysql 推送出口自带 18 条/分钟滑动窗口限流，超限的分析入库但推送丢弃
+6. **管理台保存覆盖**：表单提交是全量字段，旧版本从空表单保存会抹掉未展示字段（已修：加载后表单带全量旧值）；新设备打开设置页先确认 familysql_url 还在再保存
+7. **推送凭据**：GitHub PAT 用一次性 URL 内嵌 push（或自己终端跑 `git push` 输入凭据）；聊天里发过的 token 记得轮换
+8. **家庭对话 vs 非家庭**：推送白名单（chat_allowlist）管推送范围，归档白名单（archive_allowlist）独立管事实库来源，防工作对话污染家庭事实库
+9. **微信登录风险**：容器重启=静默重连（同设备恢复会话），不是新设备扫码；高频重启循环才危险，所以调试全部走 debug.sh
 
 ## 与上游同步
 
-上游仓库更新后：
-
-- CI 产物路径：重跑 GitHub Actions（或等下次 push），基础镜像自动带上上游修复
-- 本地路径：重跑 `./build.sh`（脚本会先 `git pull` 上游）
+上游仓库更新后：CI 产物路径重跑 Actions；本地路径重跑 `./build.sh`（自动 pull 上游 + 重放补丁）。微信大版本升级后先小号验证上游适配情况再上主环境。
 
 ## 结构
 
 ```
 ├── pyproject.toml            # 插件包定义，entry point: wechat_ai.plugins → dingtalk-push-plugin
-├── src/wechat_ai_dingtalk/   # 插件源码
+├── src/wechat_ai_dingtalk/   # 插件源码（plugin.py 桥逻辑 / webui.py 管理台）
+├── patches/                  # 对上游的两个补丁（见上表）
 ├── Dockerfile                # FROM wechat-ai-base + pip install 插件（几秒钟）
-├── docker-compose.yml        # 运行编排，端口仅绑 127.0.0.1
-├── config.example.yaml       # 运行时配置模板（只读姿态 + 插件配置）
-├── build.sh                  # 本地一键构建启动
+├── docker-compose.yml        # 运行编排，端口仅绑 127.0.0.1，WECHAT_AI_WINDOW_INIT=0
+├── config.example.yaml       # 运行时配置模板（只读姿态 + 插件 + 偏离注释）
+├── build.sh                  # 本地一键构建启动（含补丁重放）
+├── debug.sh                  # 插件热重载（微信不动）
 └── .github/workflows/        # arm64 镜像自动构建发布
 ```
