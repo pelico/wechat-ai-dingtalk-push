@@ -30,7 +30,9 @@ database:
   scan_keys: true
   active_account: ""
   poll_interval: 0.75
-  key_retry_interval: 10.0
+  # 登录前数据库恢复循环的密钥扫描间隔（秒）：SqlCipherKeyScanner 每次全量扫描微信进程内存，
+  # 是登录等待期周期性 CPU 尖峰的来源；60 = 尖峰频率降为 1/6，登录后首次出数据最多多等约 50 秒
+  key_retry_interval: 60.0
   message_map_refresh_interval: 30.0
 
 logging:
