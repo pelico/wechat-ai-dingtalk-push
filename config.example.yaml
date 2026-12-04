@@ -103,7 +103,7 @@ plugins:
     priority: 2000
   dingtalk-push-plugin:
     enabled: true
-    priority: 100
+    priority: 1500
     # ==== 钉钉群机器人（填你的 webhook；安全设置建议"加签"）====
     webhook_url: ""
     secret: ""

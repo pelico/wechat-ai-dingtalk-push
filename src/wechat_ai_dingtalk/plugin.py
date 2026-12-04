@@ -32,7 +32,9 @@ if TYPE_CHECKING:
 
 class DingTalkPushPluginConfig(BaseModel):
     enabled: bool = True
-    priority: int = 100
+    # 1500：排在 self-msg-plugin(1000) 之前，先记录自己发的消息作为上下文，
+    # 链条到 self-msg 仍会被拦截，AI 回复类插件依然拿不到写权限
+    priority: int = 1500
 
     # ---- 推送通道 ----
     webhook_url: str = ""      # 钉钉群机器人 Webhook；为空时插件只记日志不推送
@@ -54,17 +56,19 @@ class DingTalkPushPluginConfig(BaseModel):
 
 
 class DingTalkPushPlugin(Plugin):
-    """收到新消息 → 过滤 → 可选 LLM 分析 → 推送钉钉。"""
+    """收到新消息 → 过滤 → 可选 LLM 分析（带上下文）→ 推送钉钉。"""
 
-    priority = 100
+    priority = 1500
     name = "dingtalk-push-plugin"
 
     def __init__(self, bot: "Bot" = None):
         super().__init__(bot)
         self.logger = logging.getLogger(self.__class__.__name__)
+        # 动态优先级（PluginManager 按 priority 属性排序）
+        self.priority = int(self.get_plugin_config("priority", self.priority))
         # requests.Session 复用连接，降低长期挂机开销
         self._session = requests.Session()
-        # 消息流水（管理台展示用）：内存 ring buffer，最近 500 条
+        # 消息流水（管理台展示 + LLM 上下文）：内存 ring buffer，最近 500 条
         self.history = deque(maxlen=500)
         self.stats = {"seen": 0, "pushed": 0, "skipped": 0, "failed": 0}
         # 启动管理台（独立 daemon 线程，端口改配置需重启容器）
@@ -86,7 +90,8 @@ class DingTalkPushPlugin(Plugin):
         return DingTalkPushPluginConfig
 
     async def handle_message(self, context: PluginExcuteContext):
-        rec = {"time": "", "sender": "", "target": "", "type": "", "content": "", "action": "skipped", "detail": ""}
+        rec = {"time": "", "sender": "", "target": "", "type": "", "content": "",
+               "action": "skipped", "detail": "", "role": "other"}
         try:
             message = context.get_message()
             rec.update({
@@ -95,13 +100,15 @@ class DingTalkPushPlugin(Plugin):
                 "target": message.target or "",
                 "type": message.type_name,
                 "content": str(message.parsed_content)[:300] if message.parsed_content else "",
+                "role": "self" if message.is_self else "other",
             })
             self.stats["seen"] += 1
 
-            # 自己发的消息不推送（self-msg-plugin 已拦截，这里双保险）
             if message.is_self:
-                rec["detail"] = "自己发送"
-            # 群聊过滤
+                # 自己发出的消息：只记录为上下文，不推钉钉、不分析。
+                # 链条到 self-msg-plugin 仍会被拦截，写权限闸门不变。
+                rec["action"] = "self"
+                rec["detail"] = "自己发送，已记为上下文"
             elif message.is_chatroom and not self.get_plugin_config("include_chatrooms", False):
                 rec["detail"] = "群聊未开启推送"
             else:
@@ -114,13 +121,14 @@ class DingTalkPushPlugin(Plugin):
                     if not isinstance(content, str) or len(content.strip()) < self.get_plugin_config("min_text_length", 2):
                         rec["detail"] = "长度过滤"
                     else:
-                        # LLM 分析放线程池，避免阻塞消息链
+                        # LLM 分析放线程池，避免阻塞消息链；带上最近对话上下文
                         analysis = ""
                         llm_base_url = self.get_plugin_config("llm_base_url", "")
                         llm_model = self.get_plugin_config("llm_model", "")
                         if llm_base_url and llm_model:
+                            context_lines = self.recent_context(message.target or "")
                             analysis = await asyncio.to_thread(
-                                self.llm_analyze, content, llm_base_url, llm_model
+                                self.llm_analyze, content, llm_base_url, llm_model, context_lines
                             )
                         result = await asyncio.to_thread(
                             self.push_message, message.real_sender_name, message.target,
@@ -149,14 +157,37 @@ class DingTalkPushPlugin(Plugin):
 
     # ---------- LLM ----------
 
-    def llm_analyze(self, content: str, base_url: str, model: str) -> str:
+    def recent_context(self, target: str, limit: int = 10) -> List[str]:
+        """取同一会话最近的双向对话（含自己的回复），按时间顺序返回。"""
+        lines = []
+        for rec in self.history:
+            is_relevant = (
+                rec.get("role") == "self"
+                or rec.get("action") == "pushed"
+                or rec.get("detail") == "webhook 未配置，仅记录"
+            )
+            if not is_relevant or rec.get("action") == "failed":
+                continue
+            if rec.get("type") not in ("文本", "引用消息"):
+                continue
+            if target and rec.get("target") != target:
+                continue
+            who = "我" if rec.get("role") == "self" else (rec.get("sender") or "对方")
+            lines.append(f"{who}: {(rec.get('content') or '')[:100]}")
+        return lines[-limit:]
+
+    def llm_analyze(self, content: str, base_url: str, model: str, context_lines: List[str] = None) -> str:
         api_key = self.get_plugin_config("llm_api_key", "") or "empty"
+        context_block = ""
+        if context_lines:
+            context_block = "最近对话记录（『我』是自己发的，其他人是对方发的）：\n" + "\n".join(context_lines) + "\n\n"
         prompt = (
-            "你是一个职场沟通 AI 助手。分析下面这条微信消息，输出：\n"
+            "你是一个职场沟通 AI 助手。根据对话上下文分析下面这条最新收到的微信消息，输出：\n"
             "1. 心态分析（一句话，50字内）\n"
             "2. 回复建议（3条不同风格，每条不超过30字）\n"
             "格式：【心态】...\\n【建议1】...\\n【建议2】...\\n【建议3】...\n\n"
-            f'消息内容："{content}"'
+            f"{context_block}"
+            f'最新收到的消息："{content}"'
         )
         try:
             resp = self._session.post(

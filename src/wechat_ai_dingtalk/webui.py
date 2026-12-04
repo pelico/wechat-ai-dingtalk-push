@@ -166,7 +166,7 @@ table{width:100%;border-collapse:collapse;font-size:13px}
 th{color:var(--dim);text-align:left;font-weight:500;padding:6px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
 td{padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top;word-break:break-all}
 .tag{font-size:11px;padding:1px 8px;border-radius:6px;white-space:nowrap}
-.tag.pushed{background:#052e16;color:var(--ok)}.tag.skipped{background:#292524;color:var(--dim)}.tag.failed{background:#450a0a;color:var(--bad)}
+.tag.pushed{background:#052e16;color:var(--ok)}.tag.skipped{background:#292524;color:var(--dim)}.tag.failed{background:#450a0a;color:var(--bad)}.tag.self{background:#0c2a4d;color:var(--acc)}
 label{display:block;color:var(--dim);font-size:12px;margin:10px 0 4px}
 input[type=text],input[type=number],input[type=password]{width:100%;background:var(--bg);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:8px 10px;font-size:13px}
 .row{display:flex;gap:12px}.row>div{flex:1}
@@ -226,7 +226,7 @@ $('#chips').innerHTML=`<div class="chip">运行 ${Math.floor(s.uptime_seconds/60
 <div class="chip">收到 <b>${s.total_seen}</b> · 推送 <b>${s.total_pushed}</b> · 跳过 <b>${s.total_skipped}</b> · 失败 <b>${s.total_failed}</b></div>`}catch(e){}}
 async function loadMsgs(){try{const d=await api('/api/messages?limit=200');const m=d.messages||[];
 $('#msg-count').textContent=`共 ${m.length} 条（内存保留最近 500 条）`;
-$('#msgs').innerHTML=m.length?m.map(x=>`<tr><td>${x.time||''}</td><td>${esc((x.target||'')+(x.sender&&x.sender!==x.target?' ← '+x.sender:''))}</td><td>${x.type||''}</td><td>${esc((x.content||'').slice(0,120))}</td><td><span class="tag ${x.action}">${x.action==='pushed'?'已推送':x.action==='failed'?'失败':'跳过'}</span>${x.detail?`<div class="hint">${esc(x.detail)}</div>`:''}</td></tr>`).join(''):'<tr><td colspan="5" class="empty">暂无消息</td></tr>'}catch(e){}}
+$('#msgs').innerHTML=m.length?m.map(x=>`<tr><td>${x.time||''}</td><td>${esc((x.target||'')+(x.role==='self'?' (我发出)':(x.sender&&x.sender!==x.target?' ← '+x.sender:'')))}</td><td>${x.type||''}</td><td>${esc((x.content||'').slice(0,120))}</td><td><span class="tag ${x.action}">${x.action==='pushed'?'已推送':x.action==='failed'?'失败':x.action==='self'?'自己发送':'跳过'}</span>${x.detail?`<div class="hint">${esc(x.detail)}</div>`:''}</td></tr>`).join(''):'<tr><td colspan="5" class="empty">暂无消息</td></tr>'}catch(e){}}
 function esc(s){return (s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
 async function loadCfg(){try{const c=await api('/api/config');
 $('#webhook_url').value=c.webhook_url||'';$('#secret').value=c.secret||'';
