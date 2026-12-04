@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wechat-ai-dingtalk-push"
+version = "0.1.0"
+description = "DingTalk push + LLM analysis plugin for wechat-ai (read-only, never writes back to WeChat)"
+requires-python = ">=3.12"
+dependencies = [
+    "pydantic>=2.0",
+    "requests>=2.28",
+]
+
+[project.entry-points."wechat_ai.plugins"]
+dingtalk-push-plugin = "wechat_ai_dingtalk.plugin:DingTalkPushPlugin"
+
+[tool.setuptools.packages.find]
+where = ["src"]

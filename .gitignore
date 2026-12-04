@@ -1,0 +1,14 @@
+# 上游源码（本地构建用，不进仓库）
+upstream/
+
+# 本地凭据与运行数据，绝不提交
+.env
+config/
+*.log
+*.whl
+
+# 插件构建产物
+src/*.egg-info/
+__pycache__/
+build/
+dist/

@@ -1,0 +1,179 @@
+"""
+钉钉推送 + LLM 分析插件（只读）。
+
+设计原则（对应方案红线）：
+- 只消费消息，绝不调用任何 RPA 写操作（不发消息、不点击）。
+- AI 分析结果只推送到钉钉旁路，永远不回流微信输入框。
+- 任何异常都不能中断主插件链（self-msg / block-empty-room 继续工作）。
+"""
+
+import asyncio
+import base64
+import hashlib
+import hmac
+import json
+import logging
+import time
+from typing import TYPE_CHECKING, List, Type
+from urllib.parse import quote_plus
+
+import requests
+from pydantic import BaseModel
+
+from wechat_ai_bot.plugins.core.plugin_interface import Plugin, PluginExcuteContext
+from wechat_ai_bot.weixin.message_classes import MessageType
+
+if TYPE_CHECKING:
+    from wechat_ai_bot.bot import Bot
+
+
+class DingTalkPushPluginConfig(BaseModel):
+    enabled: bool = True
+    priority: int = 100
+
+    # ---- 推送通道 ----
+    webhook_url: str = ""      # 钉钉群机器人 Webhook；为空时插件只记日志不推送
+    secret: str = ""           # 加签密钥（安全设置选"加签"时必填）
+
+    # ---- 推送过滤 ----
+    include_chatrooms: bool = False   # 是否推送群聊消息
+    min_text_length: int = 2          # 短于该长度的消息不推送（"嗯""哦"级别）
+    skip_types: List[str] = ["表情包", "音视频通话", "系统消息", "拍一拍"]
+
+    # ---- LLM 分析（OpenAI 兼容接口；base_url 为空则只推原文）----
+    llm_base_url: str = ""     # 例: http://host.docker.internal:11434/v1 (Ollama)
+    llm_api_key: str = ""      # Ollama 填任意非空字符串即可
+    llm_model: str = ""        # 例: qwen3:8b
+    llm_timeout: int = 60
+
+
+class DingTalkPushPlugin(Plugin):
+    """收到新消息 → 过滤 → 可选 LLM 分析 → 推送钉钉。"""
+
+    priority = 100
+    name = "dingtalk-push-plugin"
+
+    def __init__(self, bot: "Bot" = None):
+        super().__init__(bot)
+        self.logger = logging.getLogger(self.__class__.__name__)
+        # requests.Session 复用连接，降低长期挂机开销
+        self._session = requests.Session()
+
+    # ---------- 必须实现的接口 ----------
+
+    def get_plugin_name(self) -> str:
+        return self.name
+
+    def get_plugin_description(self) -> str:
+        return "只读插件：将新消息过滤后推送钉钉，可选 LLM 生成心态分析与回复建议"
+
+    def get_priority(self) -> int:
+        return int(self.get_plugin_config("priority", self.priority))
+
+    @classmethod
+    def get_plugin_config_schema(cls) -> Type[BaseModel]:
+        return DingTalkPushPluginConfig
+
+    async def handle_message(self, context: PluginExcuteContext):
+        try:
+            message = context.get_message()
+
+            # 自己发的消息不推送（self-msg-plugin 已拦截，这里双保险）
+            if message.is_self:
+                return
+            # 群聊过滤
+            if message.is_chatroom and not self.get_plugin_config("include_chatrooms", False):
+                return
+            # 类型过滤（按中文名过滤，覆盖 MessageType 全部变体）
+            skip_types = self.get_plugin_config("skip_types", [])
+            if message.type_name in skip_types:
+                return
+
+            content = message.parsed_content
+            if not isinstance(content, str) or len(content.strip()) < self.get_plugin_config("min_text_length", 2):
+                return
+
+            # 组装推送内容；LLM 分析放线程池，避免阻塞消息链
+            analysis = None
+            llm_base_url = self.get_plugin_config("llm_base_url", "")
+            llm_model = self.get_plugin_config("llm_model", "")
+            if llm_base_url and llm_model:
+                analysis = await asyncio.to_thread(
+                    self._llm_analyze, content, llm_base_url, llm_model
+                )
+
+            await asyncio.to_thread(
+                self._push, message.real_sender_name, message.target,
+                message.type_name, content, analysis,
+            )
+        except Exception as e:
+            # 关键：插件自身异常绝不抛出，避免中断消息链
+            self.logger.error(f"处理消息时出错: {e}", exc_info=True)
+            context.add_error(self.get_plugin_name(), str(e))
+
+    # ---------- LLM ----------
+
+    def _llm_analyze(self, content: str, base_url: str, model: str) -> str:
+        api_key = self.get_plugin_config("llm_api_key", "") or "empty"
+        prompt = (
+            "你是一个职场沟通 AI 助手。分析下面这条微信消息，输出：\n"
+            "1. 心态分析（一句话，50字内）\n"
+            "2. 回复建议（3条不同风格，每条不超过30字）\n"
+            "格式：【心态】...\\n【建议1】...\\n【建议2】...\\n【建议3】...\n\n"
+            f'消息内容："{content}"'
+        )
+        try:
+            resp = self._session.post(
+                f"{base_url.rstrip('/')}/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}"},
+                json={
+                    "model": model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "stream": False,
+                },
+                timeout=self.get_plugin_config("llm_timeout", 60),
+            )
+            resp.raise_for_status()
+            return resp.json()["choices"][0]["message"]["content"].strip()
+        except Exception as e:
+            self.logger.warning(f"LLM 分析失败，只推原文: {e}")
+            return ""
+
+    # ---------- 钉钉推送 ----------
+
+    def _signed_url(self, url: str) -> str:
+        secret = self.get_plugin_config("secret", "")
+        if not secret:
+            return url
+        timestamp = str(round(time.time() * 1000))
+        sign = base64.b64encode(
+            hmac.new(secret.encode(), f"{timestamp}\n{secret}".encode(), hashlib.sha256).digest()
+        ).decode()
+        sep = "&" if "?" in url else "?"
+        return f"{url}{sep}timestamp={timestamp}&sign={quote_plus(sign)}"
+
+    def _push(self, sender: str, target: str, type_name: str, content: str, analysis: str):
+        webhook = self.get_plugin_config("webhook_url", "")
+        if not webhook:
+            self.logger.info(f"[未配置webhook，仅记录] {target} <- {sender}: {content[:50]}")
+            return
+
+        from_ = f"{target} <- {sender}" if sender and sender != target else (target or sender)
+        text = f"### 微信新消息\n**{from_}** ({type_name})\n\n> {content[:500]}"
+        if analysis:
+            text += f"\n\n---\n\n{analysis[:800]}"
+
+        try:
+            resp = self._session.post(
+                self._signed_url(webhook),
+                headers={"Content-Type": "application/json"},
+                json={"msgtype": "markdown", "markdown": {"title": "微信新消息", "text": text}},
+                timeout=10,
+            )
+            result = resp.json()
+            if result.get("errcode") != 0:
+                self.logger.warning(f"钉钉推送失败: {json.dumps(result, ensure_ascii=False)}")
+            else:
+                self.logger.info(f"已推送: {from_}: {content[:50]}")
+        except Exception as e:
+            self.logger.warning(f"钉钉推送异常: {e}")

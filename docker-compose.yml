@@ -1,0 +1,40 @@
+services:
+  wechat-ai:
+    image: ${IMAGE:-wechat-ai-dingtalk:latest}
+    container_name: wechat-ai-dingtalk
+    hostname: wechat-ai
+    privileged: true
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-100}
+      - TZ=Asia/Shanghai
+      - LANG=zh_CN.UTF-8
+      - LANGUAGE=zh_CN:zh
+      - LC_ALL=zh_CN.UTF-8
+      - TITLE=WeChat-AI
+      - CUSTOM_USER=${CUSTOM_USER:-}
+      - PASSWORD=${PASSWORD:-}
+      - AUTO_START_WECHAT=true
+      - BOT_ENABLED=true
+      - BOT_CONFIG_PATH=/config/config.yaml
+      - MCP_PORT=8000
+      - WECHAT_AI_DASHBOARD_USERNAME=${WECHAT_AI_DASHBOARD_USERNAME}
+      - WECHAT_AI_DASHBOARD_PASSWORD=${WECHAT_AI_DASHBOARD_PASSWORD}
+      - WECHAT_AI_MCP_TOKEN=${WECHAT_AI_MCP_TOKEN}
+      # 红线：写操作和管理操作全部关闭，容器只读
+      - WECHAT_AI_MCP_ADMIN_ENABLED=false
+      - WECHAT_AI_MCP_WRITE_ENABLED=false
+      - SELKIES_MANUAL_WIDTH=${SELKIES_MANUAL_WIDTH:-1920}
+      - SELKIES_MANUAL_HEIGHT=${SELKIES_MANUAL_HEIGHT:-1916}
+      - QT_AUTO_SCREEN_SCALE_FACTOR=0
+      - QT_SCALE_FACTOR=1
+      - QT_FONT_DPI=96
+    volumes:
+      - ./config:/config
+    # 只绑定本机回环，不暴露局域网/公网（安全红线）
+    ports:
+      - "127.0.0.1:3100:3000"
+      - "127.0.0.1:3101:3001"
+      - "127.0.0.1:8100:8000"
+    restart: unless-stopped
+    shm_size: "2gb"
