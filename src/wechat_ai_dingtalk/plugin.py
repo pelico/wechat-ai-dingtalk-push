@@ -49,6 +49,7 @@ class DingTalkPushPluginConfig(BaseModel):
     # ---- 角色绑定（观察者/助答模式用）----
     role_a_name: str = ""      # A（我方）显示名；A 用小号发言时留空，自动按 self 识别
     role_b_name: str = ""      # B（对方）显示名；设置后仅 B 发言触发分析推送，其余只记上下文
+    multi_roles: List[str] = []  # 多方会话名册（如 ["妻子","孩子"]）：任何人发言触发，输出逐人心态+自省
     prompt_template: str = ""  # 自定义 prompt 模板；占位符 {{context}} {{message}} {{role_a}} {{role_b}}
 
     # ---- 会话白名单 ----
@@ -137,10 +138,21 @@ class DingTalkPushPlugin(Plugin):
                     if not isinstance(content, str) or len(content.strip()) < self.get_plugin_config("min_text_length", 2):
                         rec["detail"] = "长度过滤"
                     else:
-                        # 角色绑定：设置了 B 之后，只有 B 的发言触发分析推送
+                        # 触发控制：设置了 B → 仅 B 发言触发；设置了多方名册 → 名册成员发言触发
+                        sender = message.real_sender_name or ""
                         b_name = self.get_plugin_config("role_b_name", "")
-                        if b_name and (message.real_sender_name or "") != b_name:
-                            rec["detail"] = f"非 B（{b_name}）发言，仅记上下文"
+                        multi_roles = [r.strip() for r in self.get_plugin_config("multi_roles", []) if r.strip()]
+                        if b_name:
+                            triggered = sender == b_name
+                            not_triggered_hint = f"非 B（{b_name}）发言，仅记上下文"
+                        elif multi_roles:
+                            triggered = sender in multi_roles
+                            not_triggered_hint = "不在分析名册，仅记上下文"
+                        else:
+                            triggered = True
+                            not_triggered_hint = ""
+                        if not triggered:
+                            rec["detail"] = not_triggered_hint
                         else:
                             # LLM 分析放线程池，避免阻塞消息链；带上最近对话上下文
                             analysis = ""
@@ -181,9 +193,13 @@ class DingTalkPushPlugin(Plugin):
 
     def recent_context(self, target: str, limit: int = 10) -> List[str]:
         """取同一会话最近的双向对话（含自己的回复），按时间顺序返回。
-        配置了 A/B 角色后，只保留 A/B 的发言并用角色标签标注。"""
+        角色绑定后只保留名册内成员的发言并用角色标注：
+        - 设了 B：A/B 双人模式
+        - 设了多方名册：自己 + 名册成员
+        - 都没设：保留所有发送者"""
         a_name = self.get_plugin_config("role_a_name", "")
         b_name = self.get_plugin_config("role_b_name", "")
+        multi_roles = [r.strip() for r in self.get_plugin_config("multi_roles", []) if r.strip()]
         lines = []
         for rec in self.history:
             is_relevant = (
@@ -202,10 +218,12 @@ class DingTalkPushPlugin(Plugin):
                 who = "A(我)"
             elif b_name and sender == b_name:
                 who = "B(对方)"
+            elif multi_roles and sender in multi_roles:
+                who = sender
             else:
                 who = sender or "对方"
-                if a_name or b_name:
-                    # 角色绑定模式下，第三方发言不进上下文
+                if a_name or b_name or multi_roles:
+                    # 角色绑定/名册模式下，名单外发言不进上下文
                     continue
             lines.append(f"{who}: {(rec.get('content') or '')[:100]}")
         return lines[-limit:]
@@ -231,6 +249,7 @@ class DingTalkPushPlugin(Plugin):
             )
 
         has_roles = bool(self.get_plugin_config("role_b_name", ""))
+        multi_roles = [r.strip() for r in self.get_plugin_config("multi_roles", []) if r.strip()]
         if observer and has_roles:
             # 助答模式：帮 A（我方）回复 B（对方）
             task = (
@@ -239,6 +258,17 @@ class DingTalkPushPlugin(Plugin):
                 f"1. {b_label} 的意图与情绪（50字内）\n"
                 f"2. 给 {a_label} 的回复建议（3条不同风格，每条不超过30字）\n"
                 "格式：【意图】...\\n【建议1】...\\n【建议2】...\\n【建议3】...\n\n"
+            )
+        elif observer and multi_roles:
+            # 多方会话模式：逐人心态与行为逻辑 + 动态 + 给我的回复建议 + 自省
+            task = (
+                "你是沟通分析师。对话记录中『A(我)』是我自己，其余按名字标注的是群内成员："
+                + "、".join(multi_roles) + "。\n请输出：\n"
+                "1. 【心态·名字】每个成员各一条：当前心态与行为逻辑（每人40字内）\n"
+                "2. 【动态】整体氛围与需求错位点（60字内）\n"
+                "3. 【建议1/2/3】给 A(我) 的回复建议（不同风格，每条30字内）\n"
+                "4. 【自省】若我最近的发言有情绪化或欠妥表达，指出并给一句改进版；没有则写『无』\n"
+                "格式：【心态·名字】...\\n【动态】...\\n【建议1】...\\n【建议2】...\\n【建议3】...\\n【自省】...\n\n"
             )
         elif observer:
             # 通用观察模式：分析群里其他成员之间的对话动态

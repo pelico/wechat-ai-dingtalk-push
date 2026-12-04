@@ -126,7 +126,7 @@ class PluginWebUI:
             return err
         try:
             body = await request.json()
-            for list_field in ("skip_types", "chat_allowlist"):
+            for list_field in ("skip_types", "chat_allowlist", "multi_roles"):
                 value = body.get(list_field)
                 if isinstance(value, str):
                     body[list_field] = [s.strip() for s in value.split(",") if s.strip()]
@@ -229,6 +229,9 @@ button.ghost{background:none;border:1px solid var(--line);color:var(--fg);border
       <div><label>A 昵称（我方；A 用小号发言可留空自动识别）</label><input type="text" id="role_a_name"></div>
       <div><label>B 昵称（对方；设置后仅 B 发言触发分析）</label><input type="text" id="role_b_name"></div>
     </div>
+    <div class="row">
+      <div><label>多方名册（逗号分隔，如：妻子, 孩子。名册成员发言触发分析，输出逐人心态+自省；与 B 二选一）</label><input type="text" id="multi_roles"></div>
+    </div>
     <label>自定义 Prompt 模板（占位符 {{context}} {{message}} {{role_a}} {{role_b}}；留空用内置逻辑）</label>
     <textarea id="prompt_template" rows="6" style="width:100%;background:var(--bg);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:8px 10px;font-size:13px;font-family:monospace"></textarea>
     <div style="margin-top:16px;display:flex;gap:10px">
@@ -263,6 +266,7 @@ $('#llm_base_url').value=c.llm_base_url||'';$('#llm_api_key').value=c.llm_api_ke
 $('#min_text_length').value=c.min_text_length??2;$('#skip_types').value=(c.skip_types||[]).join(', ');
 $('#include_chatrooms').checked=!!c.include_chatrooms;$('#observer_mode').checked=!!c.observer_mode;
 $('#role_a_name').value=c.role_a_name||'';$('#role_b_name').value=c.role_b_name||'';$('#prompt_template').value=c.prompt_template||'';
+$('#multi_roles').value=(c.multi_roles||[]).join(', ');
 $('#chat_allowlist').value=(c.chat_allowlist||[]).join(', ');
 api('/api/chats').then(d=>{const el=$('#chat-list');
 el.innerHTML=(d.chats||[]).map(c=>`<button class="ghost" style="padding:4px 10px;font-size:12px" onclick="addAllow('${esc(c.chat_id)}')" title="${esc(c.chat_id)}">${esc(c.name)} (${c.count})</button>`).join('')||'暂无会话记录（收到消息后出现）'}).catch(()=>{})}catch(e){}}
@@ -272,7 +276,7 @@ async function saveCfg(){const body={webhook_url:$('#webhook_url').value.trim(),
 llm_base_url:$('#llm_base_url').value.trim(),llm_api_key:$('#llm_api_key').value.trim(),llm_model:$('#llm_model').value.trim(),llm_timeout:+$('#llm_timeout').value||60,
 min_text_length:+$('#min_text_length').value||2,skip_types:$('#skip_types').value,include_chatrooms:$('#include_chatrooms').checked,observer_mode:$('#observer_mode').checked,
 role_a_name:$('#role_a_name').value.trim(),role_b_name:$('#role_b_name').value.trim(),prompt_template:$('#prompt_template').value,
-chat_allowlist:$('#chat_allowlist').value};
+multi_roles:$('#multi_roles').value,chat_allowlist:$('#chat_allowlist').value};
 try{await api('/api/config',{method:'POST',body:JSON.stringify(body)});toast('已保存并热重载');loadStatus()}catch(e){toast(e.message,false)}}
 async function testPush(){try{const r=await api('/api/test/push',{method:'POST'});$('#test-result').textContent='推送: '+r.result;toast(r.result==='ok'?'测试消息已发到钉钉':r.result,false)}catch(e){toast(e.message,false)}}
 async function testLLM(){try{const r=await api('/api/test/llm',{method:'POST'});$('#test-result').textContent=r.error?('错误: '+r.error):('LLM 输出:\n'+r.result)}catch(e){toast(e.message,false)}}
