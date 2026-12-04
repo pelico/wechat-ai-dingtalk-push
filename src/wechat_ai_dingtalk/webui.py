@@ -202,6 +202,7 @@ button.ghost{background:none;border:1px solid var(--line);color:var(--fg);border
     <div class="row"><div><label>最短消息长度（低于此长度不推送）</label><input type="number" id="min_text_length"></div></div>
     <label>跳过的消息类型（逗号分隔中文名）</label><input type="text" id="skip_types">
     <label class="check"><input type="checkbox" id="include_chatrooms"> 推送群聊消息</label>
+    <label class="check"><input type="checkbox" id="observer_mode"> 观察者模式（群聊分析他人对话态势，不生成给我的回复建议）</label>
     <div style="margin-top:16px;display:flex;gap:10px">
       <button class="act" onclick="saveCfg()">保存（热重载）</button>
       <button class="ghost" onclick="testPush()">测试钉钉推送</button>
@@ -232,10 +233,10 @@ async function loadCfg(){try{const c=await api('/api/config');
 $('#webhook_url').value=c.webhook_url||'';$('#secret').value=c.secret||'';
 $('#llm_base_url').value=c.llm_base_url||'';$('#llm_api_key').value=c.llm_api_key||'';$('#llm_model').value=c.llm_model||'';$('#llm_timeout').value=c.llm_timeout||60;
 $('#min_text_length').value=c.min_text_length??2;$('#skip_types').value=(c.skip_types||[]).join(', ');
-$('#include_chatrooms').checked=!!c.include_chatrooms}catch(e){}}
+$('#include_chatrooms').checked=!!c.include_chatrooms;$('#observer_mode').checked=!!c.observer_mode}catch(e){}}
 async function saveCfg(){const body={webhook_url:$('#webhook_url').value.trim(),secret:$('#secret').value.trim(),
 llm_base_url:$('#llm_base_url').value.trim(),llm_api_key:$('#llm_api_key').value.trim(),llm_model:$('#llm_model').value.trim(),llm_timeout:+$('#llm_timeout').value||60,
-min_text_length:+$('#min_text_length').value||2,skip_types:$('#skip_types').value,include_chatrooms:$('#include_chatrooms').checked};
+min_text_length:+$('#min_text_length').value||2,skip_types:$('#skip_types').value,include_chatrooms:$('#include_chatrooms').checked,observer_mode:$('#observer_mode').checked};
 try{await api('/api/config',{method:'POST',body:JSON.stringify(body)});toast('已保存并热重载');loadStatus()}catch(e){toast(e.message,false)}}
 async function testPush(){try{const r=await api('/api/test/push',{method:'POST'});$('#test-result').textContent='推送: '+r.result;toast(r.result==='ok'?'测试消息已发到钉钉':r.result,false)}catch(e){toast(e.message,false)}}
 async function testLLM(){try{const r=await api('/api/test/llm',{method:'POST'});$('#test-result').textContent=r.error?('错误: '+r.error):('LLM 输出:\n'+r.result)}catch(e){toast(e.message,false)}}

@@ -42,6 +42,7 @@ class DingTalkPushPluginConfig(BaseModel):
 
     # ---- 推送过滤 ----
     include_chatrooms: bool = False   # 是否推送群聊消息
+    observer_mode: bool = False       # 观察者模式：群聊里分析"其他成员之间的对话"，不生成针对我的回复建议
     min_text_length: int = 2          # 短于该长度的消息不推送（"嗯""哦"级别）
     skip_types: List[str] = ["表情包", "音视频通话", "系统消息", "拍一拍"]
 
@@ -127,8 +128,9 @@ class DingTalkPushPlugin(Plugin):
                         llm_model = self.get_plugin_config("llm_model", "")
                         if llm_base_url and llm_model:
                             context_lines = self.recent_context(message.target or "")
+                            observer = message.is_chatroom and self.get_plugin_config("observer_mode", False)
                             analysis = await asyncio.to_thread(
-                                self.llm_analyze, content, llm_base_url, llm_model, context_lines
+                                self.llm_analyze, content, llm_base_url, llm_model, context_lines, observer
                             )
                         result = await asyncio.to_thread(
                             self.push_message, message.real_sender_name, message.target,
@@ -176,18 +178,32 @@ class DingTalkPushPlugin(Plugin):
             lines.append(f"{who}: {(rec.get('content') or '')[:100]}")
         return lines[-limit:]
 
-    def llm_analyze(self, content: str, base_url: str, model: str, context_lines: List[str] = None) -> str:
+    def llm_analyze(self, content: str, base_url: str, model: str, context_lines: List[str] = None,
+                    observer: bool = False) -> str:
         api_key = self.get_plugin_config("llm_api_key", "") or "empty"
         context_block = ""
         if context_lines:
             context_block = "最近对话记录（『我』是自己发的，其他人是对方发的）：\n" + "\n".join(context_lines) + "\n\n"
+        if observer:
+            # 观察者模式：分析群里其他成员之间的对话动态
+            task = (
+                "你是对话观察分析助手。以下是群聊中其他成员的对话记录，请客观分析这些人之间的沟通：\n"
+                "1. 对话态势（谁主导、各自立场与情绪，60字内）\n"
+                "2. 分歧点与共识点（各一条）\n"
+                "3. 若第三方需要介入或推进事情，3条建议话术（每条30字内）\n"
+                "格式：【态势】...\\n【分歧】...\\n【共识】...\\n【介入1】...\\n【介入2】...\\n【介入3】...\n\n"
+            )
+        else:
+            task = (
+                "你是一个职场沟通 AI 助手。根据对话上下文分析下面这条最新收到的微信消息，输出：\n"
+                "1. 心态分析（一句话，50字内）\n"
+                "2. 回复建议（3条不同风格，每条不超过30字）\n"
+                "格式：【心态】...\\n【建议1】...\\n【建议2】...\\n【建议3】...\n\n"
+            )
         prompt = (
-            "你是一个职场沟通 AI 助手。根据对话上下文分析下面这条最新收到的微信消息，输出：\n"
-            "1. 心态分析（一句话，50字内）\n"
-            "2. 回复建议（3条不同风格，每条不超过30字）\n"
-            "格式：【心态】...\\n【建议1】...\\n【建议2】...\\n【建议3】...\n\n"
-            f"{context_block}"
-            f'最新收到的消息："{content}"'
+            task
+            + context_block
+            + f'最新收到的消息："{content}"'
         )
         try:
             resp = self._session.post(
