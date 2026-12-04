@@ -128,7 +128,7 @@ class PluginWebUI:
             return err
         try:
             body = await request.json()
-            for list_field in ("skip_types", "chat_allowlist", "multi_roles", "trivial_extra"):
+            for list_field in ("skip_types", "chat_allowlist", "multi_roles", "trivial_extra", "archive_allowlist"):
                 value = body.get(list_field)
                 if isinstance(value, str):
                     body[list_field] = [s.strip() for s in value.split(",") if s.strip()]
@@ -314,6 +314,10 @@ button.ghost{background:none;border:1px solid var(--line);color:var(--fg);border
       <div><label>分析时注入长期事实条数（0=不注入）</label><input type="number" id="familysql_history_limit"></div>
       <div><label class="check" style="margin-top:20px"><input type="checkbox" id="familysql_auto_archive"> 自动投递事实候选（status=raw，待审核）</label></div>
     </div>
+    <div class="row">
+      <div><label>归档白名单（只把这些会话投进事实库；留空=跟随推送白名单。防非家庭对话污染事实库）</label><input type="text" id="archive_allowlist"></div>
+      <div><label>归档阈值（触发消息不足 N 条的批次不入库；整批合并为一条候选）</label><input type="number" id="archive_min_messages"></div>
+    </div>
     <button class="ghost" id="btn-test-fs" onclick="testFS()">测试 familysql 连接</button> <span id="fs-result" class="hint"></span>
   </div>
 
@@ -367,6 +371,8 @@ $('#aggregation_min_wait').value=c.aggregation_min_wait==null?8:c.aggregation_mi
 $('#aggregation_max_wait').value=c.aggregation_max_wait==null?90:c.aggregation_max_wait;
 $('#skip_trivial').checked=c.skip_trivial==null?true:!!c.skip_trivial;
 $('#trivial_extra').value=(c.trivial_extra||[]).join(', ');
+$('#archive_allowlist').value=(c.archive_allowlist||[]).join(', ');
+$('#archive_min_messages').value=c.archive_min_messages==null?2:c.archive_min_messages;
 api('/api/chats').then(d=>{const el=$('#chat-list');
 el.innerHTML=(d.chats||[]).map(c=>`<span style="display:inline-flex;align-items:center;gap:4px;border:1px solid var(--line);border-radius:8px;padding:3px 8px">
 <button class="ghost" style="padding:2px 6px;font-size:12px;border:none" onclick="addAllow('${esc(c.chat_id)}')" title="加入白名单：${esc(c.chat_id)}">${esc(c.name)} (${c.count})</button>
@@ -393,7 +399,8 @@ role_a_name:$('#role_a_name').value.trim(),role_b_name:$('#role_b_name').value.t
 multi_roles:$('#multi_roles').value,chat_allowlist:$('#chat_allowlist').value,
 aggregation_mode:$('#aggregation_mode').value,aggregation_min_wait:+$('#aggregation_min_wait').value||8,
 aggregation_max_wait:+$('#aggregation_max_wait').value||90,skip_trivial:$('#skip_trivial').checked,
-trivial_extra:$('#trivial_extra').value,
+trivial_extra:$('#trivial_extra').value,archive_allowlist:$('#archive_allowlist').value,
+archive_min_messages:+$('#archive_min_messages').value||2,
 familysql_url:$('#familysql_url').value.trim(),familysql_token:$('#familysql_token').value.trim(),
 familysql_auto_archive:$('#familysql_auto_archive').checked,familysql_history_limit:+$('#familysql_history_limit').value||0};
 try{await api('/api/config',{method:'POST',body:JSON.stringify(body)});toast('已保存并热重载');loadStatus()}catch(e){toast(e.message,false)}}

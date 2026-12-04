@@ -62,6 +62,8 @@ class DingTalkPushPluginConfig(BaseModel):
     familysql_token: str = ""              # familysql 的 APP_TOKEN（未设置则不传）
     familysql_auto_archive: bool = False   # 触发分析的消息自动投递事实候选（status=raw，待你在 familysql 审核入库）
     familysql_history_limit: int = 10      # 分析时注入同名角色的历史事实条数（0=不注入）
+    archive_allowlist: List[str] = []      # 归档白名单：只把这些会话投进事实库；留空=跟随推送白名单
+    archive_min_messages: int = 2          # 归档阈值：触发消息少于该数的批次不入库（合并归档前过滤）
 
     # ---- 管理台 ----
     ui_port: int = 8200        # 修改后需重启容器生效
@@ -315,18 +317,41 @@ class DingTalkPushPlugin(Plugin):
                 self.stats["skipped"] += len(non_self)
             else:
                 # recent_context 已含批次全部消息（history 在 finally 即时追加）
-                await asyncio.to_thread(self.analyze_messages, target, chat_id)
+                output = await asyncio.to_thread(self.analyze_messages, target, chat_id)
                 for m in msgs:
                     m["rec"]["action"] = "analyzed"
                     m["rec"]["detail"] = f"聚合批次({len(non_self)}条)分析完成"
                 self.stats["pushed"] += len(trig)
                 self.logger.info(f"聚合批次分析完成: {target} ({len(non_self)}条)")
                 if self.get_plugin_config("familysql_auto_archive", False):
-                    for m in trig:
-                        await asyncio.to_thread(
-                            self.archive_to_familysql, m["sender"], m["target"],
-                            m["text"], m["create_time"],
-                        )
+                    # 分级归档（减轻审核负担 + 隔离非家庭会话）：
+                    # ① LLM 判【无需回应】的寒暄批次不进事实库
+                    # ② 触发消息数达到 archive_min_messages 才归档
+                    # ③ archive_allowlist 独立控制归档范围（留空跟随推送白名单）
+                    # ④ 整批合并为一条候选，而不是一条消息一条
+                    try:
+                        first_line = (output or "").split("\n", 1)[0]
+                        no_reply = "无需回应" in first_line
+                    except Exception:
+                        no_reply = False
+                    min_n = max(1, int(self.get_plugin_config("archive_min_messages", 2) or 1))
+                    allow = [s.strip() for s in self.get_plugin_config("archive_allowlist", []) if s.strip()]
+                    if no_reply:
+                        self.logger.info("批次判定【无需回应】，跳过事实候选归档")
+                        for m in msgs:
+                            m["rec"]["detail"] += "；寒暄批次未归档"
+                    elif len(trig) < min_n:
+                        self.logger.info(f"触发消息 {len(trig)} 条 < 阈值 {min_n}，跳过归档")
+                        for m in msgs:
+                            m["rec"]["detail"] += f"；触发消息不足 {min_n} 条未归档"
+                    elif allow and target not in allow and chat_id not in allow:
+                        self.logger.info(f"{target} 不在归档白名单，跳过")
+                        for m in msgs:
+                            m["rec"]["detail"] += "；不在归档白名单"
+                    else:
+                        await asyncio.to_thread(self._archive_batch, trig, target)
+                        for m in msgs:
+                            m["rec"]["detail"] += f"；已合并归档（{len(trig)}条→1条候选）"
         except Exception as e:
             for m in msgs:
                 m["rec"]["action"] = "failed"
@@ -467,6 +492,37 @@ class DingTalkPushPlugin(Plugin):
             except Exception as e:
                 self.logger.warning(f"familysql 查询 {name} 失败: {e}")
         return lines[:limit]
+
+    def _archive_batch(self, trig, target):
+        """合并整批触发消息为一条事实候选（status=raw），一次争论=一条待审，不逐条入库。"""
+        url = self.get_plugin_config("familysql_url", "").strip().rstrip("/")
+        if not url:
+            return "not_configured"
+        a_name = self.get_plugin_config("role_a_name", "") or "我"
+        senders, lines = [], []
+        for m in trig[:10]:
+            if m["sender"] and m["sender"] not in senders:
+                senders.append(m["sender"])
+            lines.append(f"{m['sender'] or '对方'}：{m['text'][:80]}")
+        body = {
+            "timestamp": datetime.now().isoformat(),
+            "people": ",".join(dict.fromkeys(senders + [a_name])),
+            "tags": f"微信,{target}",
+            "content": f"[{target}] " + " | ".join(lines),
+            "status": "raw",
+        }
+        try:
+            resp = self._session.post(
+                f"{url}/api/events", json=body, headers=self._fs_headers(), timeout=10,
+            )
+            if resp.status_code == 201:
+                self.logger.info(
+                    f"已投递 familysql 事实候选（合并{len(trig)}条） id={resp.json().get('id')}")
+                return "ok"
+            return f"fail: HTTP {resp.status_code}"
+        except Exception as e:
+            self.logger.warning(f"familysql 投递失败: {e}")
+            return f"fail: {e}"
 
     def archive_to_familysql(self, sender: str, target: str, content: str, create_time) -> str:
         """投递事实候选：status=raw，severity_self 不填（由人填），valence 留给 familysql 的 AI 建议。"""

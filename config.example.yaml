@@ -136,6 +136,12 @@ plugins:
     familysql_token: ""
     familysql_auto_archive: false
     familysql_history_limit: 10
+    # ---- 归档降噪（事实库防污染）----
+    # archive_allowlist：只把这些会话投进事实库（留空=跟随推送白名单）——非家庭对话不进事实库
+    # archive_min_messages：触发消息不足 N 条的批次不入库；整批合并为一条候选（一次争论=一条待审）
+    # 另有联动规则：LLM 判【无需回应】的寒暄批次自动跳过归档
+    archive_allowlist: []
+    archive_min_messages: 2
 
 openai:
   api_key: ""
