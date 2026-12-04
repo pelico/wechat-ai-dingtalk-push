@@ -3,8 +3,8 @@
 
 功能：
 - 消息流：插件实际收到/跳过/推送的每条消息及原因
-- 配置编辑：webhook、LLM、过滤规则，保存即热重载并持久化到 config.yaml
-- 连通测试：钉钉测试推送 / LLM 测试分析
+- 配置编辑：webhook、过滤规则、familysql 集成，保存即热重载并持久化到 config.yaml
+- 连通测试：钉钉测试推送 / familysql 连接测试
 
 鉴权：Bearer token，复用 WECHAT_AI_UI_TOKEN 或 WECHAT_AI_MCP_TOKEN。
 """
@@ -47,7 +47,6 @@ class PluginWebUI:
         app.router.add_get("/api/config", self._get_config)
         app.router.add_post("/api/config", self._set_config)
         app.router.add_post("/api/test/push", self._test_push)
-        app.router.add_post("/api/test/llm", self._test_llm)
         app.router.add_post("/api/test-familysql", self._test_familysql)
         runner = web.AppRunner(app)
         await runner.setup()
@@ -84,7 +83,7 @@ class PluginWebUI:
         return web.json_response({
             "uptime_seconds": int(time.time() - self.started_at),
             "webhook_configured": bool(cfg.webhook_url),
-            "llm_configured": bool(cfg.llm_base_url and cfg.llm_model),
+            "fs_configured": bool(cfg.familysql_url),
             "total_seen": self.plugin.stats["seen"],
             "total_pushed": self.plugin.stats["pushed"],
             "total_skipped": self.plugin.stats["skipped"],
@@ -148,19 +147,6 @@ class PluginWebUI:
             return err
         result = self.plugin.push_message("管理台测试", "管理台测试", "文本", "这是一条来自管理台的测试消息", "")
         return web.json_response({"result": result})
-
-    async def _test_llm(self, request):
-        if err := self._guard(request):
-            return err
-        cfg = self.plugin.get_validated_plugin_config()
-        if not (cfg.llm_base_url and cfg.llm_model):
-            return web.json_response({"error": "LLM 未配置"}, status=400)
-        loop = asyncio.get_event_loop()
-        analysis = await loop.run_in_executor(
-            None, self.plugin.llm_analyze, "老板说明天早上九点前要方案，现在十一点了",
-            cfg.llm_base_url, cfg.llm_model,
-        )
-        return web.json_response({"result": analysis or "LLM 调用失败（看容器日志）"})
 
     async def _test_familysql(self, request):
         if err := self._guard(request):
@@ -239,17 +225,12 @@ button.ghost{background:none;border:1px solid var(--line);color:var(--fg);border
   <div class="card">
     <div class="row"><div><label>钉钉 Webhook</label><input type="text" id="webhook_url" placeholder="https://oapi.dingtalk.com/robot/send?access_token=..."></div></div>
     <div class="row"><div><label>加签密钥 secret</label><input type="text" id="secret" placeholder="SEC 开头，安全设置选加签时填"></div>
-    <div><label>LLM 超时(秒)</label><input type="number" id="llm_timeout"></div></div>
-    <div class="row"><div><label>LLM Base URL（OpenAI 兼容，留空=只推原文）</label><input type="text" id="llm_base_url" placeholder="http://host.docker.internal:11434/v1"></div></div>
-    <div class="row"><div><label>LLM API Key（Ollama 随便填非空）</label><input type="password" id="llm_api_key"></div>
-    <div><label>LLM 模型</label><input type="text" id="llm_model" placeholder="qwen3:8b"></div></div>
-    <div class="row"><div><label>最短消息长度（低于此长度不推送）</label><input type="number" id="min_text_length"></div></div>
+    <div><label>最短消息长度（低于此长度不推送）</label><input type="number" id="min_text_length"></div></div>
     <label>会话白名单（群ID/对话ID/显示名，逗号分隔；留空=不过滤。从下面列表点选自动填入）</label>
     <input type="text" id="chat_allowlist">
     <div id="chat-list" class="hint" style="margin-top:6px;display:flex;flex-wrap:wrap;gap:6px"></div>
     <label>跳过的消息类型（逗号分隔中文名）</label><input type="text" id="skip_types">
     <label class="check"><input type="checkbox" id="include_chatrooms"> 推送群聊消息</label>
-    <label class="check"><input type="checkbox" id="observer_mode"> 观察者模式（群聊分析对话，不生成给小号的回复建议）</label>
     <div class="row">
       <div><label>A 昵称（我方；A 用小号发言可留空自动识别）</label><input type="text" id="role_a_name"></div>
       <div><label>B 昵称（对方；设置后仅 B 发言触发分析）</label><input type="text" id="role_b_name"></div>
@@ -257,26 +238,23 @@ button.ghost{background:none;border:1px solid var(--line);color:var(--fg);border
     <div class="row">
       <div><label>多方名册（逗号分隔，如：妻子, 孩子。名册成员发言触发分析，输出逐人心态+自省；与 B 二选一）</label><input type="text" id="multi_roles"></div>
     </div>
-    <label>自定义 Prompt 模板（占位符 {{context}} {{message}} {{role_a}} {{role_b}}；留空用内置逻辑）</label>
-    <textarea id="prompt_template" rows="6" style="width:100%;background:var(--bg);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:8px 10px;font-size:13px;font-family:monospace"></textarea>
-    <hr style="border:none;border-top:1px solid var(--line);margin:14px 0">
-    <label>familysql 集成（长期事实库）</label>
+    <div class="hint" style="margin:10px 0">AI 分析统一由 familysql 完成（mode_prompts 里编辑 live_reply 提示词）。未配置 familysql URL 时只推原文。</div>
+    <label>familysql 集成（分析中枢 + 长期事实库）</label>
     <div class="row">
       <div><label>URL（例 http://host.docker.internal:18080，留空=关闭）</label><input type="text" id="familysql_url" placeholder="http://host.docker.internal:18080"></div>
       <div><label>APP_TOKEN</label><input type="password" id="familysql_token"></div>
     </div>
     <div class="row">
-      <div><label>LLM 分析注入历史事实条数（0=不注入）</label><input type="number" id="familysql_history_limit"></div>
+      <div><label>分析时注入长期事实条数（0=不注入）</label><input type="number" id="familysql_history_limit"></div>
       <div><label class="check" style="margin-top:20px"><input type="checkbox" id="familysql_auto_archive"> 自动投递事实候选（status=raw，待审核）</label></div>
     </div>
     <button class="ghost" id="btn-test-fs" onclick="testFS()">测试 familysql 连接</button> <span id="fs-result" class="hint"></span>
     <div style="margin-top:16px;display:flex;gap:10px">
       <button class="act" onclick="saveCfg()">保存（热重载）</button>
       <button class="ghost" onclick="testPush()">测试钉钉推送</button>
-      <button class="ghost" onclick="testLLM()">测试 LLM</button>
     </div>
     <div class="hint" id="test-result"></div>
-    <div class="hint">webhook 为空时插件只记日志不推送；LLM 留空只推原文。修改 ui_port 需重启容器。</div>
+    <div class="hint">webhook 为空时插件只记日志不推送。修改 ui_port 需重启容器。</div>
   </div>
 </div>
 <div id="toast"></div>
@@ -290,7 +268,7 @@ function dot(b){return `<span class="dot" style="background:${b?'var(--ok)':'var
 async function loadStatus(){try{const s=await api('/api/status');
 $('#chips').innerHTML=`<div class="chip">运行 ${Math.floor(s.uptime_seconds/60)} 分钟</div>
 <div class="chip">${dot(s.webhook_configured)}钉钉 <b>${s.webhook_configured?'已配置':'未配置'}</b></div>
-<div class="chip">${dot(s.llm_configured)}LLM <b>${s.llm_configured?'已配置':'未配置(只推原文)'}</b></div>
+<div class="chip">${dot(s.fs_configured)}分析中枢 <b>${s.fs_configured?'familysql 已连接':'未配置(只推原文)'}</b></div>
 <div class="chip">收到 <b>${s.total_seen}</b> · 推送 <b>${s.total_pushed}</b> · 跳过 <b>${s.total_skipped}</b> · 失败 <b>${s.total_failed}</b></div>`}catch(e){}}
 async function loadMsgs(){try{const d=await api('/api/messages?limit=200');const m=d.messages||[];
 $('#msg-count').textContent=`共 ${m.length} 条（内存保留最近 500 条）`;
@@ -298,10 +276,9 @@ $('#msgs').innerHTML=m.length?m.map(x=>`<tr><td>${x.time||''}</td><td>${esc((x.t
 function esc(s){return (s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
 async function loadCfg(){try{const c=await api('/api/config');
 $('#webhook_url').value=c.webhook_url||'';$('#secret').value=c.secret||'';
-$('#llm_base_url').value=c.llm_base_url||'';$('#llm_api_key').value=c.llm_api_key||'';$('#llm_model').value=c.llm_model||'';$('#llm_timeout').value=c.llm_timeout||60;
 $('#min_text_length').value=c.min_text_length??2;$('#skip_types').value=(c.skip_types||[]).join(', ');
-$('#include_chatrooms').checked=!!c.include_chatrooms;$('#observer_mode').checked=!!c.observer_mode;
-$('#role_a_name').value=c.role_a_name||'';$('#role_b_name').value=c.role_b_name||'';$('#prompt_template').value=c.prompt_template||'';
+$('#include_chatrooms').checked=!!c.include_chatrooms;
+$('#role_a_name').value=c.role_a_name||'';$('#role_b_name').value=c.role_b_name||'';
 $('#multi_roles').value=(c.multi_roles||[]).join(', ');
 $('#familysql_url').value=c.familysql_url||'';$('#familysql_token').value=c.familysql_token||'';
 $('#familysql_history_limit').value=c.familysql_history_limit==null?10:c.familysql_history_limit;
@@ -315,15 +292,13 @@ async function testFS(){const r=$('#fs-result');r.textContent='测试中…';
 try{const cfg={};['familysql_url','familysql_token'].forEach(k=>cfg[k]=$('#'+k).value.trim());
 const resp=await api('/api/test-familysql',{method:'POST',body:JSON.stringify(cfg)});r.textContent=resp.result||resp.error||JSON.stringify(resp)}catch(e){r.textContent='失败: '+e}}
 async function saveCfg(){const body={webhook_url:$('#webhook_url').value.trim(),secret:$('#secret').value.trim(),
-llm_base_url:$('#llm_base_url').value.trim(),llm_api_key:$('#llm_api_key').value.trim(),llm_model:$('#llm_model').value.trim(),llm_timeout:+$('#llm_timeout').value||60,
-min_text_length:+$('#min_text_length').value||2,skip_types:$('#skip_types').value,include_chatrooms:$('#include_chatrooms').checked,observer_mode:$('#observer_mode').checked,
-role_a_name:$('#role_a_name').value.trim(),role_b_name:$('#role_b_name').value.trim(),prompt_template:$('#prompt_template').value,
+min_text_length:+$('#min_text_length').value||2,skip_types:$('#skip_types').value,include_chatrooms:$('#include_chatrooms').checked,
+role_a_name:$('#role_a_name').value.trim(),role_b_name:$('#role_b_name').value.trim(),
 multi_roles:$('#multi_roles').value,chat_allowlist:$('#chat_allowlist').value,
 familysql_url:$('#familysql_url').value.trim(),familysql_token:$('#familysql_token').value.trim(),
 familysql_auto_archive:$('#familysql_auto_archive').checked,familysql_history_limit:+$('#familysql_history_limit').value||0};
 try{await api('/api/config',{method:'POST',body:JSON.stringify(body)});toast('已保存并热重载');loadStatus()}catch(e){toast(e.message,false)}}
 async function testPush(){try{const r=await api('/api/test/push',{method:'POST'});$('#test-result').textContent='推送: '+r.result;toast(r.result==='ok'?'测试消息已发到钉钉':r.result,false)}catch(e){toast(e.message,false)}}
-async function testLLM(){try{const r=await api('/api/test/llm',{method:'POST'});$('#test-result').textContent=r.error?('错误: '+r.error):('LLM 输出:\n'+r.result)}catch(e){toast(e.message,false)}}
 document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('on'));b.classList.add('on');
 S.tab=b.dataset.t;$('#tab-msg').style.display=S.tab==='msg'?'':'none';$('#tab-cfg').style.display=S.tab==='cfg'?'':'none';
 if(S.tab==='cfg')loadCfg()});

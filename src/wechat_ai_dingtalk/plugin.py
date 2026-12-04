@@ -43,15 +43,16 @@ class DingTalkPushPluginConfig(BaseModel):
 
     # ---- 推送过滤 ----
     include_chatrooms: bool = False   # 是否推送群聊消息
-    observer_mode: bool = False       # 观察者模式：群聊里分析对话，不生成针对小号的回复建议
     min_text_length: int = 2          # 短于该长度的消息不推送（"嗯""哦"级别）
     skip_types: List[str] = ["表情包", "音视频通话", "系统消息", "拍一拍"]
+
+    # ---- LLM 分析（已收敛到 familysql 的 live_reply 模式 + llm_profiles）----
+    # 本插件只做消息监听、过滤、上下文整理与钉钉推送
 
     # ---- 角色绑定（观察者/助答模式用）----
     role_a_name: str = ""      # A（我方）显示名；A 用小号发言时留空，自动按 self 识别
     role_b_name: str = ""      # B（对方）显示名；设置后仅 B 发言触发分析推送，其余只记上下文
     multi_roles: List[str] = []  # 多方会话名册（如 ["妻子","孩子"]）：任何人发言触发，输出逐人心态+自省
-    prompt_template: str = ""  # 自定义 prompt 模板；占位符 {{context}} {{message}} {{role_a}} {{role_b}}
 
     # ---- 会话白名单 ----
     chat_allowlist: List[str] = []  # 群ID/对话ID/显示名；留空 = 不过滤。管理台"会话列表"可一键填入
@@ -60,13 +61,7 @@ class DingTalkPushPluginConfig(BaseModel):
     familysql_url: str = ""                # 例 http://host.docker.internal:18080；留空=关闭集成
     familysql_token: str = ""              # familysql 的 APP_TOKEN（未设置则不传）
     familysql_auto_archive: bool = False   # 触发分析的消息自动投递事实候选（status=raw，待你在 familysql 审核入库）
-    familysql_history_limit: int = 10      # LLM 分析时注入同名角色的历史事实条数（0=不注入）
-
-    # ---- LLM 分析（OpenAI 兼容接口；base_url 为空则只推原文）----
-    llm_base_url: str = ""     # 例: http://host.docker.internal:11434/v1 (Ollama)
-    llm_api_key: str = ""      # Ollama 填任意非空字符串即可
-    llm_model: str = ""        # 例: qwen3:8b
-    llm_timeout: int = 60
+    familysql_history_limit: int = 10      # 分析时注入同名角色的历史事实条数（0=不注入）
 
     # ---- 管理台 ----
     ui_port: int = 8200        # 修改后需重启容器生效
@@ -161,29 +156,18 @@ class DingTalkPushPlugin(Plugin):
                         if not triggered:
                             rec["detail"] = not_triggered_hint
                         else:
-                            # LLM 分析放线程池，避免阻塞消息链；带上最近对话上下文
+                            # AI 分析统一走 familysql live_reply（prompt 在 familysql mode_prompts 里编辑）；
+                            # 未配置 familysql 时只推原文。分析放线程池避免阻塞消息链
                             analysis = ""
-                            llm_base_url = self.get_plugin_config("llm_base_url", "")
-                            llm_model = self.get_plugin_config("llm_model", "")
-                            if llm_base_url and llm_model:
-                                context_lines = self.recent_context(message.target or "")
-                                # familysql 长期事实注入（同名角色的人工确认事实）
-                                fs_url = self.get_plugin_config("familysql_url", "").strip()
-                                fs_limit = int(self.get_plugin_config("familysql_history_limit", 0) or 0)
-                                if fs_url and fs_limit > 0:
-                                    try:
-                                        fs_lines = await asyncio.to_thread(self.fetch_familysql_context)
-                                        if fs_lines:
-                                            context_lines = (
-                                                ["——以下来自 familysql 长期事实库——"] + fs_lines
-                                                + ["——以上为长期背景，以下为近期对话——"] + context_lines
-                                            )
-                                    except Exception as e:
-                                        self.logger.warning(f"familysql 历史注入失败: {e}")
-                                observer = message.is_chatroom and self.get_plugin_config("observer_mode", False)
-                                analysis = await asyncio.to_thread(
-                                    self.llm_analyze, content, llm_base_url, llm_model, context_lines, observer
-                                )
+                            fs_url = self.get_plugin_config("familysql_url", "").strip()
+                            if fs_url:
+                                try:
+                                    analysis = await asyncio.to_thread(
+                                        self.analyze_via_familysql,
+                                        sender, content, message.target or "",
+                                    )
+                                except Exception as e:
+                                    self.logger.warning(f"familysql 分析失败: {e}")
                             result = await asyncio.to_thread(
                                 self.push_message, message.real_sender_name, message.target,
                                 message.type_name, content, analysis,
@@ -255,83 +239,46 @@ class DingTalkPushPlugin(Plugin):
             lines.append(f"{who}: {(rec.get('content') or '')[:100]}")
         return lines[-limit:]
 
-    def llm_analyze(self, content: str, base_url: str, model: str, context_lines: List[str] = None,
-                    observer: bool = False) -> str:
-        api_key = self.get_plugin_config("llm_api_key", "") or "empty"
-        a_label = self.get_plugin_config("role_a_name", "") or "我方"
-        b_label = self.get_plugin_config("role_b_name", "") or "对方"
-        context_block = ""
-        if context_lines:
-            context_block = "最近对话记录：\n" + "\n".join(context_lines) + "\n\n"
-
-        # 自定义模板优先；占位符 {{context}} {{message}} {{role_a}} {{role_b}}
-        template = self.get_plugin_config("prompt_template", "")
-        if template.strip():
-            return self._chat_llm(
-                template.replace("{{context}}", context_block)
-                        .replace("{{message}}", content)
-                        .replace("{{role_a}}", a_label)
-                        .replace("{{role_b}}", b_label),
-                base_url, model, api_key,
-            )
-
-        has_roles = bool(self.get_plugin_config("role_b_name", ""))
-        multi_roles = [r.strip() for r in self.get_plugin_config("multi_roles", []) if r.strip()]
-        if observer and has_roles:
-            # 助答模式：帮 A（我方）回复 B（对方）
-            task = (
-                f"你是对话分析助手。『{a_label}』是我方，『{b_label}』是对方。"
-                "根据对话记录分析下面这条最新消息，输出：\n"
-                f"1. {b_label} 的意图与情绪（50字内）\n"
-                f"2. 给 {a_label} 的回复建议（3条不同风格，每条不超过30字）\n"
-                "格式：【意图】...\\n【建议1】...\\n【建议2】...\\n【建议3】...\n\n"
-            )
-        elif observer and multi_roles:
-            # 多方会话模式：逐人心态与行为逻辑 + 动态 + 给我的回复建议 + 自省
-            task = (
-                "你是沟通分析师。对话记录中『A(我)』是我自己，其余按名字标注的是群内成员："
-                + "、".join(multi_roles) + "。\n请输出：\n"
-                "1. 【心态·名字】每个成员各一条：当前心态与行为逻辑（每人40字内）\n"
-                "2. 【动态】整体氛围与需求错位点（60字内）\n"
-                "3. 【建议1/2/3】给 A(我) 的回复建议（不同风格，每条30字内）\n"
-                "4. 【自省】若我最近的发言有情绪化或欠妥表达，指出并给一句改进版；没有则写『无』\n"
-                "格式：【心态·名字】...\\n【动态】...\\n【建议1】...\\n【建议2】...\\n【建议3】...\\n【自省】...\n\n"
-            )
-        elif observer:
-            # 通用观察模式：分析群里其他成员之间的对话动态
-            task = (
-                "你是对话观察分析助手。以下是群聊中其他成员的对话记录，请客观分析这些人之间的沟通：\n"
-                "1. 对话态势（谁主导、各自立场与情绪，60字内）\n"
-                "2. 分歧点与共识点（各一条）\n"
-                "3. 若第三方需要介入或推进事情，3条建议话术（每条30字内）\n"
-                "格式：【态势】...\\n【分歧】...\\n【共识】...\\n【介入1】...\\n【介入2】...\\n【介入3】...\n\n"
-            )
-        else:
-            task = (
-                "你是一个职场沟通 AI 助手。根据对话上下文分析下面这条最新收到的微信消息，输出：\n"
-                "1. 心态分析（一句话，50字内）\n"
-                "2. 回复建议（3条不同风格，每条不超过30字）\n"
-                "格式：【心态】...\\n【建议1】...\\n【建议2】...\\n【建议3】...\n\n"
-            )
-        return self._chat_llm(task + context_block + f'最新收到的消息："{content}"', base_url, model, api_key)
-
-    def _chat_llm(self, prompt: str, base_url: str, model: str, api_key: str) -> str:
-        try:
-            resp = self._session.post(
-                f"{base_url.rstrip('/')}/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}"},
-                json={
-                    "model": model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "stream": False,
-                },
-                timeout=self.get_plugin_config("llm_timeout", 60),
-            )
-            resp.raise_for_status()
-            return resp.json()["choices"][0]["message"]["content"].strip()
-        except Exception as e:
-            self.logger.warning(f"LLM 分析失败，只推原文: {e}")
+    def analyze_via_familysql(self, sender: str, content: str, target: str) -> str:
+        """调用 familysql live_reply 自动分析：近期对话 + 触发消息 + 长期事实 → 分析文本。
+        prompt 与 LLM 配置都在 familysql 侧管理（mode_prompts / llm_profiles）。"""
+        url = self.get_plugin_config("familysql_url", "").strip().rstrip("/")
+        if not url:
             return ""
+        # 近期对话（触发消息作为最后一条）
+        messages = []
+        for line in self.recent_context(target):
+            who, _, text = line.partition(": ")
+            messages.append({"who": who.strip(), "text": text.strip()})
+        messages.append({"who": sender or "对方", "text": content})
+        # 长期事实（人工确认过的，familysql 的核心资产）
+        facts = self.fetch_familysql_context()
+        body = {
+            "participants": self._analysis_participants(),
+            "messages": messages,
+            "facts": facts,
+            "meta": {"source": "wechat-plugin", "chat": target},
+        }
+        resp = self._session.post(
+            f"{url}/api/analyze/live", json=body, headers=self._fs_headers(), timeout=120,
+        )
+        resp.raise_for_status()
+        return (resp.json() or {}).get("output", "")
+
+    def _analysis_participants(self) -> List[str]:
+        """参与者名单：B / 多方名册 / A，供 familysql 侧记录与查询。"""
+        b_name = self.get_plugin_config("role_b_name", "")
+        multi_roles = [r.strip() for r in self.get_plugin_config("multi_roles", []) if r.strip()]
+        a_name = self.get_plugin_config("role_a_name", "")
+        if b_name:
+            names = [b_name]
+        elif multi_roles:
+            names = multi_roles
+        else:
+            names = []
+        if a_name:
+            names.append(a_name)
+        return names or ["我"]
 
     # ---------- familysql 集成 ----------
 
