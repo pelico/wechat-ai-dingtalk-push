@@ -198,6 +198,8 @@ td{padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top;word-b
 .tag{font-size:11px;padding:1px 8px;border-radius:6px;white-space:nowrap}
 .tag.pushed{background:#052e16;color:var(--ok)}.tag.skipped{background:#292524;color:var(--dim)}.tag.failed{background:#450a0a;color:var(--bad)}.tag.self{background:#0c2a4d;color:var(--acc)}
 label{display:block;color:var(--dim);font-size:12px;margin:10px 0 4px}
+.card h3{font-size:14px;margin:0 0 6px;color:var(--acc)}
+.card{scroll-margin-top:12px}
 input[type=text],input[type=number],input[type=password]{width:100%;background:var(--bg);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:8px 10px;font-size:13px}
 .row{display:flex;gap:12px}.row>div{flex:1}
 button.act{background:var(--acc);color:#0b1020;border:none;border-radius:8px;padding:8px 18px;font-size:13px;cursor:pointer;font-weight:600}
@@ -223,38 +225,56 @@ button.ghost{background:none;border:1px solid var(--line);color:var(--fg);border
 
 <div id="tab-cfg" style="display:none">
   <div class="card">
+    <h3>📡 推送通道（钉钉）</h3>
     <div class="row"><div><label>钉钉 Webhook</label><input type="text" id="webhook_url" placeholder="https://oapi.dingtalk.com/robot/send?access_token=..."></div></div>
-    <div class="row"><div><label>加签密钥 secret</label><input type="text" id="secret" placeholder="SEC 开头，安全设置选加签时填"></div>
-    <div><label>最短消息长度（低于此长度不推送）</label><input type="number" id="min_text_length"></div></div>
+    <div class="row"><div><label>加签密钥 secret（安全设置选"加签"时填）</label><input type="text" id="secret" placeholder="SEC 开头"></div>
+    <div><label>推送优先级：webhook 为空时只记日志不推送</label><input type="text" disabled placeholder="即时建议 → 钉钉群"></div></div>
+  </div>
+
+  <div class="card">
+    <h3>🔍 推送过滤（什么消息值得看）</h3>
+    <div class="row">
+      <div><label>最短消息长度（低于此长度不推送）</label><input type="number" id="min_text_length"></div>
+      <div><label>跳过的消息类型（逗号分隔中文名）</label><input type="text" id="skip_types"></div>
+    </div>
+    <label class="check"><input type="checkbox" id="include_chatrooms"> 推送群聊消息</label>
     <label>会话白名单（群ID/对话ID/显示名，逗号分隔；留空=不过滤。从下面列表点选自动填入）</label>
     <input type="text" id="chat_allowlist">
     <div id="chat-list" class="hint" style="margin-top:6px;display:flex;flex-wrap:wrap;gap:6px"></div>
-    <label>跳过的消息类型（逗号分隔中文名）</label><input type="text" id="skip_types">
-    <label class="check"><input type="checkbox" id="include_chatrooms"> 推送群聊消息</label>
+  </div>
+
+  <div class="card">
+    <h3>🎭 分析触发（谁发言时触发 AI 分析）</h3>
     <div class="row">
       <div><label>A 昵称（我方；A 用小号发言可留空自动识别）</label><input type="text" id="role_a_name"></div>
       <div><label>B 昵称（对方；设置后仅 B 发言触发分析）</label><input type="text" id="role_b_name"></div>
     </div>
+    <label>多方名册（逗号分隔，如：妻子, 孩子。名册成员发言触发分析，输出逐人心态+自省；与 B 二选一）</label>
+    <input type="text" id="multi_roles">
+    <div class="hint" style="margin-top:8px">三人以上会话用名册，双人对话填 B 即可；两者都不填 = 所有过滤后的消息都触发。</div>
+  </div>
+
+  <div class="card">
+    <h3>🧠 分析中枢（familysql）</h3>
+    <div class="hint" style="margin:0 0 8px">AI 分析统一由 familysql 完成：提示词在 familysql 的 mode_prompts 里编辑 live_reply，LLM 走它的 llm_profiles。未配置 URL 时只推原文。</div>
     <div class="row">
-      <div><label>多方名册（逗号分隔，如：妻子, 孩子。名册成员发言触发分析，输出逐人心态+自省；与 B 二选一）</label><input type="text" id="multi_roles"></div>
-    </div>
-    <div class="hint" style="margin:10px 0">AI 分析统一由 familysql 完成（mode_prompts 里编辑 live_reply 提示词）。未配置 familysql URL 时只推原文。</div>
-    <label>familysql 集成（分析中枢 + 长期事实库）</label>
-    <div class="row">
-      <div><label>URL（例 http://host.docker.internal:18080，留空=关闭）</label><input type="text" id="familysql_url" placeholder="http://host.docker.internal:18080"></div>
-      <div><label>APP_TOKEN</label><input type="password" id="familysql_token"></div>
+      <div><label>URL（留空=关闭分析，例 http://host.docker.internal:18080）</label><input type="text" id="familysql_url" placeholder="http://host.docker.internal:18080"></div>
+      <div><label>APP_TOKEN（familysql 未设鉴权可留空）</label><input type="password" id="familysql_token"></div>
     </div>
     <div class="row">
       <div><label>分析时注入长期事实条数（0=不注入）</label><input type="number" id="familysql_history_limit"></div>
       <div><label class="check" style="margin-top:20px"><input type="checkbox" id="familysql_auto_archive"> 自动投递事实候选（status=raw，待审核）</label></div>
     </div>
     <button class="ghost" id="btn-test-fs" onclick="testFS()">测试 familysql 连接</button> <span id="fs-result" class="hint"></span>
-    <div style="margin-top:16px;display:flex;gap:10px">
+  </div>
+
+  <div class="card" style="position:sticky;bottom:0;z-index:5;box-shadow:0 -4px 16px rgba(0,0,0,.4)">
+    <div style="display:flex;gap:10px;align-items:center">
       <button class="act" onclick="saveCfg()">保存（热重载）</button>
       <button class="ghost" onclick="testPush()">测试钉钉推送</button>
+      <span class="hint" id="test-result" style="margin:0"></span>
     </div>
-    <div class="hint" id="test-result"></div>
-    <div class="hint">webhook 为空时插件只记日志不推送。修改 ui_port 需重启容器。</div>
+    <div class="hint" style="margin-top:8px">保存即时生效（微信进程不受影响）；修改 ui_port 需重启容器。</div>
   </div>
 </div>
 <div id="toast"></div>
