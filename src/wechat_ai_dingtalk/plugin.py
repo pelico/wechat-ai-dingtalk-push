@@ -8,16 +8,11 @@
 """
 
 import asyncio
-import base64
-import hashlib
-import hmac
-import json
 import logging
 import time
 from collections import deque
 from datetime import datetime
 from typing import TYPE_CHECKING, List, Type
-from urllib.parse import quote_plus
 
 import requests
 from pydantic import BaseModel
@@ -37,21 +32,18 @@ class DingTalkPushPluginConfig(BaseModel):
     # 链条到 self-msg 仍会被拦截，AI 回复类插件依然拿不到写权限
     priority: int = 1500
 
-    # ---- 推送通道 ----
-    webhook_url: str = ""      # 钉钉群机器人 Webhook；为空时插件只记日志不推送
-    secret: str = ""           # 加签密钥（安全设置选"加签"时必填）
-
     # ---- 推送过滤 ----
     include_chatrooms: bool = False   # 是否推送群聊消息
     min_text_length: int = 2          # 短于该长度的消息不推送（"嗯""哦"级别）
     skip_types: List[str] = ["表情包", "音视频通话", "系统消息", "拍一拍"]
 
-    # ---- LLM 分析（已收敛到 familysql 的 live_reply 模式 + llm_profiles）----
-    # 本插件只做消息监听、过滤、上下文整理与钉钉推送
+    # ---- 角色绑定 ----
+    # 本插件是纯桥：消息监听、过滤、上下文整理、投递 familysql 分析。
+    # AI 分析与钉钉推送出口全部在 familysql（live_reply + 通知出口）。
 
-    # ---- 角色绑定（观察者/助答模式用）----
+    # ---- 角色绑定（分析触发用）----
     role_a_name: str = ""      # A（我方）显示名；A 用小号发言时留空，自动按 self 识别
-    role_b_name: str = ""      # B（对方）显示名；设置后仅 B 发言触发分析推送，其余只记上下文
+    role_b_name: str = ""      # B（对方）显示名；设置后仅 B 发言触发分析，其余只记上下文
     multi_roles: List[str] = []  # 多方会话名册（如 ["妻子","孩子"]）：任何人发言触发，输出逐人心态+自省
 
     # ---- 会话白名单 ----
@@ -68,7 +60,7 @@ class DingTalkPushPluginConfig(BaseModel):
 
 
 class DingTalkPushPlugin(Plugin):
-    """收到新消息 → 过滤 → 可选 LLM 分析（带上下文）→ 推送钉钉。"""
+    """收到新消息 → 过滤 → 投递 familysql 分析（分析+推送都在 familysql 侧完成）。"""
 
     priority = 1500
     name = "dingtalk-push-plugin"
@@ -156,33 +148,24 @@ class DingTalkPushPlugin(Plugin):
                         if not triggered:
                             rec["detail"] = not_triggered_hint
                         else:
-                            # AI 分析统一走 familysql live_reply（prompt 在 familysql mode_prompts 里编辑）；
-                            # 未配置 familysql 时只推原文。分析放线程池避免阻塞消息链
-                            analysis = ""
+                            # 投递 familysql 分析：分析与钉钉推送出口都在 familysql 侧完成。
+                            # 放线程池避免阻塞消息链
                             fs_url = self.get_plugin_config("familysql_url", "").strip()
                             if fs_url:
                                 try:
-                                    analysis = await asyncio.to_thread(
+                                    await asyncio.to_thread(
                                         self.analyze_via_familysql,
                                         sender, content, message.target or "",
                                     )
+                                    rec["action"] = "analyzed"
+                                    self.stats["pushed"] += 1
                                 except Exception as e:
-                                    self.logger.warning(f"familysql 分析失败: {e}")
-                            result = await asyncio.to_thread(
-                                self.push_message, message.real_sender_name, message.target,
-                                message.type_name, content, analysis,
-                            )
-                            if result == "ok":
-                                rec["action"] = "pushed"
-                                self.stats["pushed"] += 1
-                            elif result == "not_configured":
-                                rec["action"] = "skipped"
-                                rec["detail"] = "webhook 未配置，仅记录"
-                                self.stats["skipped"] += 1
+                                    rec["action"] = "failed"
+                                    rec["detail"] = f"familysql 分析失败: {e}"
+                                    self.stats["failed"] += 1
                             else:
-                                rec["action"] = "failed"
-                                rec["detail"] = result
-                                self.stats["failed"] += 1
+                                rec["detail"] = "familysql 未配置，仅记录"
+                                self.stats["skipped"] += 1
                             # familysql 事实候选投递（status=raw，人工审核入库）
                             if fs_url and self.get_plugin_config("familysql_auto_archive", False):
                                 await asyncio.to_thread(
@@ -215,8 +198,8 @@ class DingTalkPushPlugin(Plugin):
         for rec in self.history:
             is_relevant = (
                 rec.get("role") == "self"
-                or rec.get("action") == "pushed"
-                or rec.get("detail") == "webhook 未配置，仅记录"
+                or rec.get("action") in ("pushed", "analyzed")
+                or rec.get("detail") == "familysql 未配置，仅记录"
             )
             if not is_relevant or rec.get("action") == "failed":
                 continue
@@ -362,46 +345,3 @@ class DingTalkPushPlugin(Plugin):
             return f"HTTP {resp.status_code}（401 = token 不对）"
         except Exception as e:
             return f"连接失败: {e}"
-
-    # ---------- 钉钉推送 ----------
-
-    def _signed_url(self, url: str) -> str:
-        secret = self.get_plugin_config("secret", "")
-        if not secret:
-            return url
-        timestamp = str(round(time.time() * 1000))
-        sign = base64.b64encode(
-            hmac.new(secret.encode(), f"{timestamp}\n{secret}".encode(), hashlib.sha256).digest()
-        ).decode()
-        sep = "&" if "?" in url else "?"
-        return f"{url}{sep}timestamp={timestamp}&sign={quote_plus(sign)}"
-
-    def push_message(self, sender: str, target: str, type_name: str, content: str, analysis: str) -> str:
-        """推送钉钉，返回状态: ok / not_configured / fail:..."""
-        webhook = self.get_plugin_config("webhook_url", "")
-        if not webhook:
-            self.logger.info(f"[未配置webhook，仅记录] {target} <- {sender}: {content[:50]}")
-            return "not_configured"
-
-        from_ = f"{target} <- {sender}" if sender and sender != target else (target or sender)
-        text = f"### 微信新消息\n**{from_}** ({type_name})\n\n> {content[:500]}"
-        if analysis:
-            text += f"\n\n---\n\n{analysis[:800]}"
-
-        try:
-            resp = self._session.post(
-                self._signed_url(webhook),
-                headers={"Content-Type": "application/json"},
-                json={"msgtype": "markdown", "markdown": {"title": "微信新消息", "text": text}},
-                timeout=10,
-            )
-            result = resp.json()
-            if result.get("errcode") != 0:
-                detail = json.dumps(result, ensure_ascii=False)[:150]
-                self.logger.warning(f"钉钉推送失败: {detail}")
-                return f"fail: {detail}"
-            self.logger.info(f"已推送: {from_}: {content[:50]}")
-            return "ok"
-        except Exception as e:
-            self.logger.warning(f"钉钉推送异常: {e}")
-            return f"fail: {e}"

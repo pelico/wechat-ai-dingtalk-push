@@ -2,9 +2,10 @@
 钉钉推送插件的轻量管理台（aiohttp，独立线程运行）。
 
 功能：
-- 消息流：插件实际收到/跳过/推送的每条消息及原因
-- 配置编辑：webhook、过滤规则、familysql 集成，保存即热重载并持久化到 config.yaml
-- 连通测试：钉钉测试推送 / familysql 连接测试
+- 消息流：插件实际收到/跳过/投递分析的每条消息及原因
+- 配置编辑：过滤规则、分析触发、familysql 集成，保存即热重载并持久化到 config.yaml
+- 连通测试：familysql 连接测试
+- 说明：AI 分析与钉钉推送出口统一在 familysql（live_reply + 通知出口），本插件是纯桥
 
 鉴权：Bearer token，复用 WECHAT_AI_UI_TOKEN 或 WECHAT_AI_MCP_TOKEN。
 """
@@ -46,7 +47,6 @@ class PluginWebUI:
         app.router.add_get("/api/chats", self._chats)
         app.router.add_get("/api/config", self._get_config)
         app.router.add_post("/api/config", self._set_config)
-        app.router.add_post("/api/test/push", self._test_push)
         app.router.add_post("/api/test-familysql", self._test_familysql)
         runner = web.AppRunner(app)
         await runner.setup()
@@ -82,7 +82,6 @@ class PluginWebUI:
         h = self.plugin.history
         return web.json_response({
             "uptime_seconds": int(time.time() - self.started_at),
-            "webhook_configured": bool(cfg.webhook_url),
             "fs_configured": bool(cfg.familysql_url),
             "total_seen": self.plugin.stats["seen"],
             "total_pushed": self.plugin.stats["pushed"],
@@ -142,12 +141,6 @@ class PluginWebUI:
         self.logger.info("配置已通过管理台更新并热重载")
         return web.json_response({"ok": True, "config": validated.model_dump()})
 
-    async def _test_push(self, request):
-        if err := self._guard(request):
-            return err
-        result = self.plugin.push_message("管理台测试", "管理台测试", "文本", "这是一条来自管理台的测试消息", "")
-        return web.json_response({"result": result})
-
     async def _test_familysql(self, request):
         if err := self._guard(request):
             return err
@@ -176,7 +169,7 @@ class PluginWebUI:
 INDEX_HTML = r"""<!DOCTYPE html>
 <html lang="zh"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>微信 → 钉钉 推送管理台</title>
+<title>微信桥 · 管理台</title>
 <style>
 :root{--bg:#0f1115;--card:#1a1d24;--line:#2a2e38;--fg:#e6e8ec;--dim:#8b90a0;--ok:#4ade80;--warn:#fbbf24;--bad:#f87171;--acc:#6ea8fe}
 *{box-sizing:border-box;margin:0;padding:0}
@@ -196,7 +189,7 @@ table{width:100%;border-collapse:collapse;font-size:13px}
 th{color:var(--dim);text-align:left;font-weight:500;padding:6px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
 td{padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top;word-break:break-all}
 .tag{font-size:11px;padding:1px 8px;border-radius:6px;white-space:nowrap}
-.tag.pushed{background:#052e16;color:var(--ok)}.tag.skipped{background:#292524;color:var(--dim)}.tag.failed{background:#450a0a;color:var(--bad)}.tag.self{background:#0c2a4d;color:var(--acc)}
+.tag.pushed{background:#052e16;color:var(--ok)}.tag.analyzed{background:#052e16;color:var(--ok)}.tag.skipped{background:#292524;color:var(--dim)}.tag.failed{background:#450a0a;color:var(--bad)}.tag.self{background:#0c2a4d;color:var(--acc)}
 label{display:block;color:var(--dim);font-size:12px;margin:10px 0 4px}
 .card h3{font-size:14px;margin:0 0 6px;color:var(--acc)}
 .card{scroll-margin-top:12px}
@@ -209,7 +202,7 @@ button.ghost{background:none;border:1px solid var(--line);color:var(--fg);border
 .check{display:flex;align-items:center;gap:8px;margin-top:10px;color:var(--fg);font-size:13px}
 .empty{color:var(--dim);text-align:center;padding:24px 0}
 </style></head><body><div class="wrap">
-<h1>微信 → 钉钉 推送管理台</h1>
+<h1>微信桥 · 管理台</h1>
 <div class="sub">只读旁路 · AI 建议只进钉钉，不回微信 · 配置保存后热重载</div>
 <div class="chips" id="chips"></div>
 <div class="tabs"><button class="on" data-t="msg">消息流</button><button data-t="cfg">设置</button></div>
@@ -224,13 +217,6 @@ button.ghost{background:none;border:1px solid var(--line);color:var(--fg);border
 </div>
 
 <div id="tab-cfg" style="display:none">
-  <div class="card">
-    <h3>📡 推送通道（钉钉）</h3>
-    <div class="row"><div><label>钉钉 Webhook</label><input type="text" id="webhook_url" placeholder="https://oapi.dingtalk.com/robot/send?access_token=..."></div></div>
-    <div class="row"><div><label>加签密钥 secret（安全设置选"加签"时填）</label><input type="text" id="secret" placeholder="SEC 开头"></div>
-    <div><label>推送优先级：webhook 为空时只记日志不推送</label><input type="text" disabled placeholder="即时建议 → 钉钉群"></div></div>
-  </div>
-
   <div class="card">
     <h3>🔍 推送过滤（什么消息值得看）</h3>
     <div class="row">
@@ -271,10 +257,9 @@ button.ghost{background:none;border:1px solid var(--line);color:var(--fg);border
   <div class="card" style="position:sticky;bottom:0;z-index:5;box-shadow:0 -4px 16px rgba(0,0,0,.4)">
     <div style="display:flex;gap:10px;align-items:center">
       <button class="act" onclick="saveCfg()">保存（热重载）</button>
-      <button class="ghost" onclick="testPush()">测试钉钉推送</button>
       <span class="hint" id="test-result" style="margin:0"></span>
     </div>
-    <div class="hint" style="margin-top:8px">保存即时生效（微信进程不受影响）；修改 ui_port 需重启容器。</div>
+    <div class="hint" style="margin-top:8px">钉钉推送由 familysql 统一出口（webhook 配在 familysql 的 compose 环境变量里）；保存即时生效，微信进程不受影响；修改 ui_port 需重启容器。</div>
   </div>
 </div>
 <div id="toast"></div>
@@ -287,15 +272,13 @@ function api(path,opt={}){return fetch(path,{...opt,headers:{'Content-Type':'app
 function dot(b){return `<span class="dot" style="background:${b?'var(--ok)':'var(--dim)'}"></span>`}
 async function loadStatus(){try{const s=await api('/api/status');
 $('#chips').innerHTML=`<div class="chip">运行 ${Math.floor(s.uptime_seconds/60)} 分钟</div>
-<div class="chip">${dot(s.webhook_configured)}钉钉 <b>${s.webhook_configured?'已配置':'未配置'}</b></div>
-<div class="chip">${dot(s.fs_configured)}分析中枢 <b>${s.fs_configured?'familysql 已连接':'未配置(只推原文)'}</b></div>
-<div class="chip">收到 <b>${s.total_seen}</b> · 推送 <b>${s.total_pushed}</b> · 跳过 <b>${s.total_skipped}</b> · 失败 <b>${s.total_failed}</b></div>`}catch(e){}}
+<div class="chip">${dot(s.fs_configured)}分析中枢 <b>${s.fs_configured?'familysql 已连接':'未配置(仅记录不分析)'}</b></div>
+<div class="chip">收到 <b>${s.total_seen}</b> · 分析 <b>${s.total_pushed}</b> · 跳过 <b>${s.total_skipped}</b> · 失败 <b>${s.total_failed}</b></div>`}catch(e){}}
 async function loadMsgs(){try{const d=await api('/api/messages?limit=200');const m=d.messages||[];
 $('#msg-count').textContent=`共 ${m.length} 条（内存保留最近 500 条）`;
-$('#msgs').innerHTML=m.length?m.map(x=>`<tr><td>${x.time||''}</td><td>${esc((x.target||'')+(x.role==='self'?' (我发出)':(x.sender&&x.sender!==x.target?' ← '+x.sender:'')))}</td><td>${x.type||''}</td><td>${esc((x.content||'').slice(0,120))}</td><td><span class="tag ${x.action}">${x.action==='pushed'?'已推送':x.action==='failed'?'失败':x.action==='self'?'自己发送':'跳过'}</span>${x.detail?`<div class="hint">${esc(x.detail)}</div>`:''}</td></tr>`).join(''):'<tr><td colspan="5" class="empty">暂无消息</td></tr>'}catch(e){}}
+$('#msgs').innerHTML=m.length?m.map(x=>`<tr><td>${x.time||''}</td><td>${esc((x.target||'')+(x.role==='self'?' (我发出)':(x.sender&&x.sender!==x.target?' ← '+x.sender:'')))}</td><td>${x.type||''}</td><td>${esc((x.content||'').slice(0,120))}</td><td><span class="tag ${x.action}">${x.action==='pushed'||x.action==='analyzed'?'已分析':x.action==='failed'?'失败':x.action==='self'?'自己发送':'跳过'}</span>${x.detail?`<div class="hint">${esc(x.detail)}</div>`:''}</td></tr>`).join(''):'<tr><td colspan="5" class="empty">暂无消息</td></tr>'}catch(e){}}
 function esc(s){return (s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
 async function loadCfg(){try{const c=await api('/api/config');
-$('#webhook_url').value=c.webhook_url||'';$('#secret').value=c.secret||'';
 $('#min_text_length').value=c.min_text_length??2;$('#skip_types').value=(c.skip_types||[]).join(', ');
 $('#include_chatrooms').checked=!!c.include_chatrooms;
 $('#role_a_name').value=c.role_a_name||'';$('#role_b_name').value=c.role_b_name||'';
@@ -311,14 +294,13 @@ cur.add(id);el.value=[...cur].join(', ')}
 async function testFS(){const r=$('#fs-result');r.textContent='测试中…';
 try{const cfg={};['familysql_url','familysql_token'].forEach(k=>cfg[k]=$('#'+k).value.trim());
 const resp=await api('/api/test-familysql',{method:'POST',body:JSON.stringify(cfg)});r.textContent=resp.result||resp.error||JSON.stringify(resp)}catch(e){r.textContent='失败: '+e}}
-async function saveCfg(){const body={webhook_url:$('#webhook_url').value.trim(),secret:$('#secret').value.trim(),
+async function saveCfg(){const body={
 min_text_length:+$('#min_text_length').value||2,skip_types:$('#skip_types').value,include_chatrooms:$('#include_chatrooms').checked,
 role_a_name:$('#role_a_name').value.trim(),role_b_name:$('#role_b_name').value.trim(),
 multi_roles:$('#multi_roles').value,chat_allowlist:$('#chat_allowlist').value,
 familysql_url:$('#familysql_url').value.trim(),familysql_token:$('#familysql_token').value.trim(),
 familysql_auto_archive:$('#familysql_auto_archive').checked,familysql_history_limit:+$('#familysql_history_limit').value||0};
 try{await api('/api/config',{method:'POST',body:JSON.stringify(body)});toast('已保存并热重载');loadStatus()}catch(e){toast(e.message,false)}}
-async function testPush(){try{const r=await api('/api/test/push',{method:'POST'});$('#test-result').textContent='推送: '+r.result;toast(r.result==='ok'?'测试消息已发到钉钉':r.result,false)}catch(e){toast(e.message,false)}}
 document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('on'));b.classList.add('on');
 S.tab=b.dataset.t;$('#tab-msg').style.display=S.tab==='msg'?'':'none';$('#tab-cfg').style.display=S.tab==='cfg'?'':'none';
 if(S.tab==='cfg')loadCfg()});
