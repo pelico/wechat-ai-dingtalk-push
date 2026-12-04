@@ -116,6 +116,9 @@ plugins:
     llm_api_key: ""
     llm_model: ""
     llm_timeout: 60
+    # 管理台端口（宿主机访问 http://localhost:8200，token 用 WECHAT_AI_MCP_TOKEN）
+    # 修改后需重启容器
+    ui_port: 8200
 
 openai:
   api_key: ""

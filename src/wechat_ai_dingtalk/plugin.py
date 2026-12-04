@@ -14,6 +14,7 @@ import hmac
 import json
 import logging
 import time
+from collections import deque
 from typing import TYPE_CHECKING, List, Type
 from urllib.parse import quote_plus
 
@@ -22,6 +23,8 @@ from pydantic import BaseModel
 
 from wechat_ai_bot.plugins.core.plugin_interface import Plugin, PluginExcuteContext
 from wechat_ai_bot.weixin.message_classes import MessageType
+
+from .webui import PluginWebUI
 
 if TYPE_CHECKING:
     from wechat_ai_bot.bot import Bot
@@ -46,6 +49,9 @@ class DingTalkPushPluginConfig(BaseModel):
     llm_model: str = ""        # 例: qwen3:8b
     llm_timeout: int = 60
 
+    # ---- 管理台 ----
+    ui_port: int = 8200        # 修改后需重启容器生效
+
 
 class DingTalkPushPlugin(Plugin):
     """收到新消息 → 过滤 → 可选 LLM 分析 → 推送钉钉。"""
@@ -58,6 +64,11 @@ class DingTalkPushPlugin(Plugin):
         self.logger = logging.getLogger(self.__class__.__name__)
         # requests.Session 复用连接，降低长期挂机开销
         self._session = requests.Session()
+        # 消息流水（管理台展示用）：内存 ring buffer，最近 500 条
+        self.history = deque(maxlen=500)
+        self.stats = {"seen": 0, "pushed": 0, "skipped": 0, "failed": 0}
+        # 启动管理台（独立 daemon 线程，端口改配置需重启容器）
+        PluginWebUI(self, int(self.get_plugin_config("ui_port", 8200))).start()
 
     # ---------- 必须实现的接口 ----------
 
@@ -75,45 +86,70 @@ class DingTalkPushPlugin(Plugin):
         return DingTalkPushPluginConfig
 
     async def handle_message(self, context: PluginExcuteContext):
+        rec = {"time": "", "sender": "", "target": "", "type": "", "content": "", "action": "skipped", "detail": ""}
         try:
             message = context.get_message()
+            rec.update({
+                "time": message.str_time,
+                "sender": message.real_sender_name or "",
+                "target": message.target or "",
+                "type": message.type_name,
+                "content": str(message.parsed_content)[:300] if message.parsed_content else "",
+            })
+            self.stats["seen"] += 1
 
             # 自己发的消息不推送（self-msg-plugin 已拦截，这里双保险）
             if message.is_self:
-                return
+                rec["detail"] = "自己发送"
             # 群聊过滤
-            if message.is_chatroom and not self.get_plugin_config("include_chatrooms", False):
-                return
-            # 类型过滤（按中文名过滤，覆盖 MessageType 全部变体）
-            skip_types = self.get_plugin_config("skip_types", [])
-            if message.type_name in skip_types:
-                return
-
-            content = message.parsed_content
-            if not isinstance(content, str) or len(content.strip()) < self.get_plugin_config("min_text_length", 2):
-                return
-
-            # 组装推送内容；LLM 分析放线程池，避免阻塞消息链
-            analysis = None
-            llm_base_url = self.get_plugin_config("llm_base_url", "")
-            llm_model = self.get_plugin_config("llm_model", "")
-            if llm_base_url and llm_model:
-                analysis = await asyncio.to_thread(
-                    self._llm_analyze, content, llm_base_url, llm_model
-                )
-
-            await asyncio.to_thread(
-                self._push, message.real_sender_name, message.target,
-                message.type_name, content, analysis,
-            )
+            elif message.is_chatroom and not self.get_plugin_config("include_chatrooms", False):
+                rec["detail"] = "群聊未开启推送"
+            else:
+                # 类型过滤（按中文名过滤，覆盖 MessageType 全部变体）
+                skip_types = self.get_plugin_config("skip_types", [])
+                if message.type_name in skip_types:
+                    rec["detail"] = f"类型过滤: {message.type_name}"
+                else:
+                    content = message.parsed_content
+                    if not isinstance(content, str) or len(content.strip()) < self.get_plugin_config("min_text_length", 2):
+                        rec["detail"] = "长度过滤"
+                    else:
+                        # LLM 分析放线程池，避免阻塞消息链
+                        analysis = ""
+                        llm_base_url = self.get_plugin_config("llm_base_url", "")
+                        llm_model = self.get_plugin_config("llm_model", "")
+                        if llm_base_url and llm_model:
+                            analysis = await asyncio.to_thread(
+                                self.llm_analyze, content, llm_base_url, llm_model
+                            )
+                        result = await asyncio.to_thread(
+                            self.push_message, message.real_sender_name, message.target,
+                            message.type_name, content, analysis,
+                        )
+                        if result == "ok":
+                            rec["action"] = "pushed"
+                            self.stats["pushed"] += 1
+                        elif result == "not_configured":
+                            rec["action"] = "skipped"
+                            rec["detail"] = "webhook 未配置，仅记录"
+                            self.stats["skipped"] += 1
+                        else:
+                            rec["action"] = "failed"
+                            rec["detail"] = result
+                            self.stats["failed"] += 1
         except Exception as e:
             # 关键：插件自身异常绝不抛出，避免中断消息链
+            rec["action"] = "failed"
+            rec["detail"] = str(e)[:200]
+            self.stats["failed"] += 1
             self.logger.error(f"处理消息时出错: {e}", exc_info=True)
             context.add_error(self.get_plugin_name(), str(e))
+        finally:
+            self.history.append(rec)
 
     # ---------- LLM ----------
 
-    def _llm_analyze(self, content: str, base_url: str, model: str) -> str:
+    def llm_analyze(self, content: str, base_url: str, model: str) -> str:
         api_key = self.get_plugin_config("llm_api_key", "") or "empty"
         prompt = (
             "你是一个职场沟通 AI 助手。分析下面这条微信消息，输出：\n"
@@ -152,11 +188,12 @@ class DingTalkPushPlugin(Plugin):
         sep = "&" if "?" in url else "?"
         return f"{url}{sep}timestamp={timestamp}&sign={quote_plus(sign)}"
 
-    def _push(self, sender: str, target: str, type_name: str, content: str, analysis: str):
+    def push_message(self, sender: str, target: str, type_name: str, content: str, analysis: str) -> str:
+        """推送钉钉，返回状态: ok / not_configured / fail:..."""
         webhook = self.get_plugin_config("webhook_url", "")
         if not webhook:
             self.logger.info(f"[未配置webhook，仅记录] {target} <- {sender}: {content[:50]}")
-            return
+            return "not_configured"
 
         from_ = f"{target} <- {sender}" if sender and sender != target else (target or sender)
         text = f"### 微信新消息\n**{from_}** ({type_name})\n\n> {content[:500]}"
@@ -172,8 +209,11 @@ class DingTalkPushPlugin(Plugin):
             )
             result = resp.json()
             if result.get("errcode") != 0:
-                self.logger.warning(f"钉钉推送失败: {json.dumps(result, ensure_ascii=False)}")
-            else:
-                self.logger.info(f"已推送: {from_}: {content[:50]}")
+                detail = json.dumps(result, ensure_ascii=False)[:150]
+                self.logger.warning(f"钉钉推送失败: {detail}")
+                return f"fail: {detail}"
+            self.logger.info(f"已推送: {from_}: {content[:50]}")
+            return "ok"
         except Exception as e:
             self.logger.warning(f"钉钉推送异常: {e}")
+            return f"fail: {e}"
