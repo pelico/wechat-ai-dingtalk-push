@@ -15,6 +15,7 @@ import logging
 import os
 import threading
 import time
+from urllib.parse import quote_plus
 
 from aiohttp import web
 
@@ -47,6 +48,8 @@ class PluginWebUI:
         app.router.add_get("/api/chats", self._chats)
         app.router.add_get("/api/config", self._get_config)
         app.router.add_post("/api/config", self._set_config)
+        app.router.add_get("/api/chat-contexts", self._chat_contexts)
+        app.router.add_post("/api/chat-context", self._chat_context_save)
         app.router.add_post("/api/test-familysql", self._test_familysql)
         runner = web.AppRunner(app)
         await runner.setup()
@@ -141,6 +144,53 @@ class PluginWebUI:
         self.logger.info("配置已通过管理台更新并热重载")
         return web.json_response({"ok": True, "config": validated.model_dump()})
 
+    async def _chat_contexts(self, request):
+        if err := self._guard(request):
+            return err
+        # 代理 familysql 的对话背景列表（供会话列表标注"已配背景"）
+        url = self.plugin.get_plugin_config("familysql_url", "").strip().rstrip("/")
+        if not url:
+            return web.json_response({"contexts": []})
+        try:
+            resp = self.plugin._session.get(
+                f"{url}/api/chat-contexts", headers=self.plugin._fs_headers(), timeout=10)
+            if resp.status_code == 200:
+                return web.json_response({"contexts": resp.json() or []})
+            return web.json_response({"error": f"HTTP {resp.status_code}"}, status=502)
+        except Exception as e:
+            return web.json_response({"error": str(e)}, status=502)
+
+    async def _chat_context_save(self, request):
+        if err := self._guard(request):
+            return err
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "bad json"}, status=400)
+        chat_key = str(body.get("chat_key") or "").strip()
+        if not chat_key:
+            return web.json_response({"error": "chat_key 不能为空"}, status=400)
+        url = self.plugin.get_plugin_config("familysql_url", "").strip().rstrip("/")
+        if not url:
+            return web.json_response({"error": "familysql 未配置"}, status=400)
+        payload = {"chat_key": chat_key,
+                   "chat_name": str(body.get("chat_name") or ""),
+                   "background": str(body.get("background") or "")}
+        try:
+            if body.get("delete"):
+                resp = self.plugin._session.delete(
+                    f"{url}/api/chat-contexts/{quote_plus(chat_key)}",
+                    headers=self.plugin._fs_headers(), timeout=10)
+            else:
+                resp = self.plugin._session.post(
+                    f"{url}/api/chat-contexts", json=payload,
+                    headers=self.plugin._fs_headers(), timeout=10)
+            if resp.status_code in (200, 201):
+                return web.json_response({"ok": True})
+            return web.json_response({"error": f"HTTP {resp.status_code}"}, status=502)
+        except Exception as e:
+            return web.json_response({"error": str(e)}, status=502)
+
     async def _test_familysql(self, request):
         if err := self._guard(request):
             return err
@@ -174,7 +224,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
 :root{--bg:#0f1115;--card:#1a1d24;--line:#2a2e38;--fg:#e6e8ec;--dim:#8b90a0;--ok:#4ade80;--warn:#fbbf24;--bad:#f87171;--acc:#6ea8fe}
 *{box-sizing:border-box;margin:0;padding:0}
 body{background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
-.wrap{max-width:960px;margin:24px auto;padding:0 16px}
+.wrap{max-width:1280px;margin:24px auto;padding:0 16px}
 h1{font-size:18px;margin-bottom:4px}
 .sub{color:var(--dim);font-size:12px;margin-bottom:16px}
 .chips{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px}
@@ -262,6 +312,18 @@ button.ghost{background:none;border:1px solid var(--line);color:var(--fg);border
     <div class="hint" style="margin-top:8px">钉钉推送由 familysql 统一出口（webhook 配在 familysql 的 compose 环境变量里）；保存即时生效，微信进程不受影响；修改 ui_port 需重启容器。</div>
   </div>
 </div>
+<div id="ctx-dialog" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:50;align-items:center;justify-content:center">
+  <div class="card" style="width:640px;max-width:92vw">
+    <h3>🧩 对话专属背景：<span id="ctx-name"></span></h3>
+    <div class="hint" style="margin:6px 0">分析这段对话时会叠加此背景给 AI（通用 live_reply 提示词不变）。例如与 C 聊天写"他是我的直属领导，最近在评估我的晋升"，与 D 写"她是我大学室友，说话直但没恶意"。留空/删除则走通用兜底。chat_key：<span id="ctx-key" style="color:var(--acc)"></span></div>
+    <textarea id="ctx-bg" rows="6" style="width:100%;background:var(--bg);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:8px 10px;font-size:13px"></textarea>
+    <div style="margin-top:10px;display:flex;gap:10px">
+      <button class="act" onclick="saveCtx()">保存</button>
+      <button class="ghost" onclick="delCtx()">删除背景</button>
+      <button class="ghost" onclick="closeCtx()">取消</button>
+    </div>
+  </div>
+</div>
 <div id="toast"></div>
 <script>
 const S={tab:'msg',timer:null};
@@ -288,7 +350,20 @@ $('#familysql_history_limit').value=c.familysql_history_limit==null?10:c.familys
 $('#familysql_auto_archive').checked=!!c.familysql_auto_archive;
 $('#chat_allowlist').value=(c.chat_allowlist||[]).join(', ');
 api('/api/chats').then(d=>{const el=$('#chat-list');
-el.innerHTML=(d.chats||[]).map(c=>`<button class="ghost" style="padding:4px 10px;font-size:12px" onclick="addAllow('${esc(c.chat_id)}')" title="${esc(c.chat_id)}">${esc(c.name)} (${c.count})</button>`).join('')||'暂无会话记录（收到消息后出现）'}).catch(()=>{})}catch(e){}}
+el.innerHTML=(d.chats||[]).map(c=>`<span style="display:inline-flex;align-items:center;gap:4px;border:1px solid var(--line);border-radius:8px;padding:3px 8px">
+<button class="ghost" style="padding:2px 6px;font-size:12px;border:none" onclick="addAllow('${esc(c.chat_id)}')" title="加入白名单：${esc(c.chat_id)}">${esc(c.name)} (${c.count})</button>
+<button class="ghost" style="padding:2px 6px;font-size:12px" id="ctxbtn-${btoa(unescape(encodeURIComponent(c.chat_id))).replace(/=/g,'')}" onclick="openCtx('${esc(c.chat_id)}','${esc(c.name)}')">背景</button></span>`).join('')||'暂无会话记录（收到消息后出现）';
+return api('/api/chat-contexts')}).then(d=>loadCtxMarks((d&&d.contexts)||[])).catch(()=>{})}catch(e){}}
+async function loadCtxMarks(ctxs){try{const list=ctxs&&ctxs.length?ctxs:((await api('/api/chat-contexts')).contexts||[]);
+document.querySelectorAll('[id^="ctxbtn-"]').forEach(b=>{b.textContent='背景'});
+list.forEach(x=>{const id='ctxbtn-'+btoa(unescape(encodeURIComponent(x.chat_key))).replace(/=/g,'');const b=document.getElementById(id);if(b)b.textContent='背景●'})}catch(e){}}
+function openCtx(key,name){$('#ctx-key').value=key;$('#ctx-name').textContent=name;
+api('/api/chat-contexts').then(d=>{const hit=(d.contexts||[]).find(x=>x.chat_key===key);$('#ctx-bg').value=hit?(hit.background||''):'';$('#ctx-dialog').style.display='flex'}).catch(()=>{$('#ctx-bg').value='';$('#ctx-dialog').style.display='flex'})}
+function closeCtx(){$('#ctx-dialog').style.display='none'}
+async function saveCtx(){const body={chat_key:$('#ctx-key').value,chat_name:$('#ctx-name').textContent,background:$('#ctx-bg').value};
+try{await api('/api/chat-context',{method:'POST',body:JSON.stringify(body)});toast('背景已保存（下次分析即生效）');closeCtx();loadCtxMarks()}catch(e){toast(e.message,false)}}
+async function delCtx(){if(!confirm('删除该对话的专属背景？'))return;
+try{await api('/api/chat-context',{method:'POST',body:JSON.stringify({chat_key:$('#ctx-key').value,delete:true})});toast('已删除');closeCtx();loadCtxMarks()}catch(e){toast(e.message,false)}}
 function addAllow(id){const el=$('#chat_allowlist');const cur=new Set(el.value.split(',').map(s=>s.trim()).filter(Boolean));
 cur.add(id);el.value=[...cur].join(', ')}
 async function testFS(){const r=$('#fs-result');r.textContent='测试中…';

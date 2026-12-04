@@ -155,7 +155,7 @@ class DingTalkPushPlugin(Plugin):
                                 try:
                                     await asyncio.to_thread(
                                         self.analyze_via_familysql,
-                                        sender, content, message.target or "",
+                                        sender, content, message.target or "", chat_id,
                                     )
                                     rec["action"] = "analyzed"
                                     self.stats["pushed"] += 1
@@ -222,9 +222,10 @@ class DingTalkPushPlugin(Plugin):
             lines.append(f"{who}: {(rec.get('content') or '')[:100]}")
         return lines[-limit:]
 
-    def analyze_via_familysql(self, sender: str, content: str, target: str) -> str:
+    def analyze_via_familysql(self, sender: str, content: str, target: str, chat_key: str = "") -> str:
         """调用 familysql live_reply 自动分析：近期对话 + 触发消息 + 长期事实 → 分析文本。
-        prompt 与 LLM 配置都在 familysql 侧管理（mode_prompts / llm_profiles）。"""
+        prompt 与 LLM 配置都在 familysql 侧管理（mode_prompts / llm_profiles），
+        chat_key 命中 familysql 的对话背景时自动叠加专属背景。"""
         url = self.get_plugin_config("familysql_url", "").strip().rstrip("/")
         if not url:
             return ""
@@ -240,6 +241,7 @@ class DingTalkPushPlugin(Plugin):
             "participants": self._analysis_participants(),
             "messages": messages,
             "facts": facts,
+            "chat_key": chat_key or target,
             "meta": {"source": "wechat-plugin", "chat": target},
         }
         resp = self._session.post(
