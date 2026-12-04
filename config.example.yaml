@@ -122,6 +122,13 @@ plugins:
     # 会话白名单：群ID/对话ID/显示名均可；留空 = 不过滤
     # 登录后管理台设置页会列出实际收到过消息的会话，点选自动填入
     chat_allowlist: []
+    # ---- familysql 集成（长期跟踪）----
+    # url 例：http://host.docker.internal:18080（familysql 跑在本机另一容器时）
+    # 自动投递的事实候选 status=raw，需在 familysql 审核入库；severity_self 永不自动填写
+    familysql_url: ""
+    familysql_token: ""
+    familysql_auto_archive: false
+    familysql_history_limit: 10
 
 openai:
   api_key: ""

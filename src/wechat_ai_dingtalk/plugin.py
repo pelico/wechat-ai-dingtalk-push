@@ -15,6 +15,7 @@ import json
 import logging
 import time
 from collections import deque
+from datetime import datetime
 from typing import TYPE_CHECKING, List, Type
 from urllib.parse import quote_plus
 
@@ -54,6 +55,12 @@ class DingTalkPushPluginConfig(BaseModel):
 
     # ---- 会话白名单 ----
     chat_allowlist: List[str] = []  # 群ID/对话ID/显示名；留空 = 不过滤。管理台"会话列表"可一键填入
+
+    # ---- familysql 集成（长期跟踪）----
+    familysql_url: str = ""                # 例 http://host.docker.internal:18080；留空=关闭集成
+    familysql_token: str = ""              # familysql 的 APP_TOKEN（未设置则不传）
+    familysql_auto_archive: bool = False   # 触发分析的消息自动投递事实候选（status=raw，待你在 familysql 审核入库）
+    familysql_history_limit: int = 10      # LLM 分析时注入同名角色的历史事实条数（0=不注入）
 
     # ---- LLM 分析（OpenAI 兼容接口；base_url 为空则只推原文）----
     llm_base_url: str = ""     # 例: http://host.docker.internal:11434/v1 (Ollama)
@@ -160,6 +167,19 @@ class DingTalkPushPlugin(Plugin):
                             llm_model = self.get_plugin_config("llm_model", "")
                             if llm_base_url and llm_model:
                                 context_lines = self.recent_context(message.target or "")
+                                # familysql 长期事实注入（同名角色的人工确认事实）
+                                fs_url = self.get_plugin_config("familysql_url", "").strip()
+                                fs_limit = int(self.get_plugin_config("familysql_history_limit", 0) or 0)
+                                if fs_url and fs_limit > 0:
+                                    try:
+                                        fs_lines = await asyncio.to_thread(self.fetch_familysql_context)
+                                        if fs_lines:
+                                            context_lines = (
+                                                ["——以下来自 familysql 长期事实库——"] + fs_lines
+                                                + ["——以上为长期背景，以下为近期对话——"] + context_lines
+                                            )
+                                    except Exception as e:
+                                        self.logger.warning(f"familysql 历史注入失败: {e}")
                                 observer = message.is_chatroom and self.get_plugin_config("observer_mode", False)
                                 analysis = await asyncio.to_thread(
                                     self.llm_analyze, content, llm_base_url, llm_model, context_lines, observer
@@ -179,6 +199,13 @@ class DingTalkPushPlugin(Plugin):
                                 rec["action"] = "failed"
                                 rec["detail"] = result
                                 self.stats["failed"] += 1
+                            # familysql 事实候选投递（status=raw，人工审核入库）
+                            if fs_url and self.get_plugin_config("familysql_auto_archive", False):
+                                await asyncio.to_thread(
+                                    self.archive_to_familysql,
+                                    message.real_sender_name or "", message.target or "", content,
+                                    message.create_time,
+                                )
         except Exception as e:
             # 关键：插件自身异常绝不抛出，避免中断消息链
             rec["action"] = "failed"
@@ -305,6 +332,89 @@ class DingTalkPushPlugin(Plugin):
         except Exception as e:
             self.logger.warning(f"LLM 分析失败，只推原文: {e}")
             return ""
+
+    # ---------- familysql 集成 ----------
+
+    def _fs_headers(self) -> dict:
+        token = self.get_plugin_config("familysql_token", "")
+        return {"Authorization": f"Bearer {token}"} if token else {}
+
+    def fetch_familysql_context(self) -> List[str]:
+        """拉取同名角色的历史事实（人工确认过的），作为 LLM 的长期背景。"""
+        url = self.get_plugin_config("familysql_url", "").strip().rstrip("/")
+        limit = int(self.get_plugin_config("familysql_history_limit", 0) or 0)
+        if not url or limit <= 0:
+            return []
+        b_name = self.get_plugin_config("role_b_name", "")
+        multi_roles = [r.strip() for r in self.get_plugin_config("multi_roles", []) if r.strip()]
+        a_name = self.get_plugin_config("role_a_name", "")
+        if b_name:
+            names = [b_name]
+        elif multi_roles:
+            names = multi_roles
+        elif a_name:
+            names = [a_name]
+        else:
+            names = []
+        lines, seen = [], set()
+        for name in names[:5]:
+            try:
+                resp = self._session.get(
+                    f"{url}/api/events", params={"people": name},
+                    headers=self._fs_headers(), timeout=10,
+                )
+                resp.raise_for_status()
+                for ev in (resp.json() or [])[:limit]:
+                    line = f"[{str(ev.get('timestamp', ''))[:10]}|{ev.get('valence') or '—'}] {ev.get('content', '')[:100]}"
+                    if line in seen:
+                        continue
+                    seen.add(line)
+                    lines.append(f"({name}) {line}")
+            except Exception as e:
+                self.logger.warning(f"familysql 查询 {name} 失败: {e}")
+        return lines[:limit]
+
+    def archive_to_familysql(self, sender: str, target: str, content: str, create_time) -> str:
+        """投递事实候选：status=raw，severity_self 不填（由人填），valence 留给 familysql 的 AI 建议。"""
+        url = self.get_plugin_config("familysql_url", "").strip().rstrip("/")
+        if not url:
+            return "not_configured"
+        a_name = self.get_plugin_config("role_a_name", "") or "我"
+        people = a_name if not sender or sender == a_name else f"{sender},{a_name}"
+        body = {
+            "timestamp": datetime.fromtimestamp(create_time).isoformat() if create_time else datetime.now().isoformat(),
+            "people": people,
+            "tags": f"微信,{target}",
+            "content": f"[{target}] {sender}：{content[:300]}",
+            "status": "raw",
+        }
+        try:
+            resp = self._session.post(
+                f"{url}/api/events", json=body, headers=self._fs_headers(), timeout=10,
+            )
+            if resp.status_code == 201:
+                self.logger.info(f"已投递 familysql 事实候选 id={resp.json().get('id')}")
+                return "ok"
+            return f"fail: HTTP {resp.status_code}"
+        except Exception as e:
+            self.logger.warning(f"familysql 投递失败: {e}")
+            return f"fail: {e}"
+
+    def test_familysql(self) -> str:
+        """管理台连接测试：GET /api/metadata。"""
+        url = self.get_plugin_config("familysql_url", "").strip().rstrip("/")
+        if not url:
+            return "未配置 URL"
+        try:
+            resp = self._session.get(f"{url}/api/metadata", headers=self._fs_headers(), timeout=10)
+            if resp.status_code == 200:
+                data = resp.json()
+                people = data.get("people") if isinstance(data, dict) else None
+                n = len(people) if isinstance(people, list) else "?"
+                return f"ok（连接成功，人物数 {n}）"
+            return f"HTTP {resp.status_code}（401 = token 不对）"
+        except Exception as e:
+            return f"连接失败: {e}"
 
     # ---------- 钉钉推送 ----------
 

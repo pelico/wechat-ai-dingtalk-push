@@ -48,6 +48,7 @@ class PluginWebUI:
         app.router.add_post("/api/config", self._set_config)
         app.router.add_post("/api/test/push", self._test_push)
         app.router.add_post("/api/test/llm", self._test_llm)
+        app.router.add_post("/api/test-familysql", self._test_familysql)
         runner = web.AppRunner(app)
         await runner.setup()
         site = web.TCPSite(runner, "0.0.0.0", self.port)
@@ -161,6 +162,30 @@ class PluginWebUI:
         )
         return web.json_response({"result": analysis or "LLM 调用失败（看容器日志）"})
 
+    async def _test_familysql(self, request):
+        if err := self._guard(request):
+            return err
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        url = str(body.get("familysql_url") or "").strip()
+        token = str(body.get("familysql_token") or "").strip()
+        if not url:
+            return web.json_response({"error": "未配置 URL"}, status=400)
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        try:
+            resp = self.plugin._session.get(
+                url.rstrip("/") + "/api/metadata", headers=headers, timeout=10)
+            if resp.status_code == 200:
+                data = resp.json()
+                people = data.get("people") if isinstance(data, dict) else None
+                n = len(people) if isinstance(people, list) else "?"
+                return web.json_response({"result": f"ok（连接成功，人物数 {n}）"})
+            return web.json_response({"result": f"HTTP {resp.status_code}（401 = token 不对）"})
+        except Exception as e:
+            return web.json_response({"result": f"连接失败: {e}"})
+
 
 INDEX_HTML = r"""<!DOCTYPE html>
 <html lang="zh"><head><meta charset="utf-8">
@@ -234,6 +259,17 @@ button.ghost{background:none;border:1px solid var(--line);color:var(--fg);border
     </div>
     <label>自定义 Prompt 模板（占位符 {{context}} {{message}} {{role_a}} {{role_b}}；留空用内置逻辑）</label>
     <textarea id="prompt_template" rows="6" style="width:100%;background:var(--bg);border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:8px 10px;font-size:13px;font-family:monospace"></textarea>
+    <hr style="border:none;border-top:1px solid var(--line);margin:14px 0">
+    <label>familysql 集成（长期事实库）</label>
+    <div class="row">
+      <div><label>URL（例 http://host.docker.internal:18080，留空=关闭）</label><input type="text" id="familysql_url" placeholder="http://host.docker.internal:18080"></div>
+      <div><label>APP_TOKEN</label><input type="password" id="familysql_token"></div>
+    </div>
+    <div class="row">
+      <div><label>LLM 分析注入历史事实条数（0=不注入）</label><input type="number" id="familysql_history_limit"></div>
+      <div><label class="check" style="margin-top:20px"><input type="checkbox" id="familysql_auto_archive"> 自动投递事实候选（status=raw，待审核）</label></div>
+    </div>
+    <button class="ghost" id="btn-test-fs" onclick="testFS()">测试 familysql 连接</button> <span id="fs-result" class="hint"></span>
     <div style="margin-top:16px;display:flex;gap:10px">
       <button class="act" onclick="saveCfg()">保存（热重载）</button>
       <button class="ghost" onclick="testPush()">测试钉钉推送</button>
@@ -267,16 +303,24 @@ $('#min_text_length').value=c.min_text_length??2;$('#skip_types').value=(c.skip_
 $('#include_chatrooms').checked=!!c.include_chatrooms;$('#observer_mode').checked=!!c.observer_mode;
 $('#role_a_name').value=c.role_a_name||'';$('#role_b_name').value=c.role_b_name||'';$('#prompt_template').value=c.prompt_template||'';
 $('#multi_roles').value=(c.multi_roles||[]).join(', ');
+$('#familysql_url').value=c.familysql_url||'';$('#familysql_token').value=c.familysql_token||'';
+$('#familysql_history_limit').value=c.familysql_history_limit==null?10:c.familysql_history_limit;
+$('#familysql_auto_archive').checked=!!c.familysql_auto_archive;
 $('#chat_allowlist').value=(c.chat_allowlist||[]).join(', ');
 api('/api/chats').then(d=>{const el=$('#chat-list');
 el.innerHTML=(d.chats||[]).map(c=>`<button class="ghost" style="padding:4px 10px;font-size:12px" onclick="addAllow('${esc(c.chat_id)}')" title="${esc(c.chat_id)}">${esc(c.name)} (${c.count})</button>`).join('')||'暂无会话记录（收到消息后出现）'}).catch(()=>{})}catch(e){}}
 function addAllow(id){const el=$('#chat_allowlist');const cur=new Set(el.value.split(',').map(s=>s.trim()).filter(Boolean));
 cur.add(id);el.value=[...cur].join(', ')}
+async function testFS(){const r=$('#fs-result');r.textContent='测试中…';
+try{const cfg={};['familysql_url','familysql_token'].forEach(k=>cfg[k]=$('#'+k).value.trim());
+const resp=await api('/api/test-familysql',{method:'POST',body:JSON.stringify(cfg)});r.textContent=resp.result||resp.error||JSON.stringify(resp)}catch(e){r.textContent='失败: '+e}}
 async function saveCfg(){const body={webhook_url:$('#webhook_url').value.trim(),secret:$('#secret').value.trim(),
 llm_base_url:$('#llm_base_url').value.trim(),llm_api_key:$('#llm_api_key').value.trim(),llm_model:$('#llm_model').value.trim(),llm_timeout:+$('#llm_timeout').value||60,
 min_text_length:+$('#min_text_length').value||2,skip_types:$('#skip_types').value,include_chatrooms:$('#include_chatrooms').checked,observer_mode:$('#observer_mode').checked,
 role_a_name:$('#role_a_name').value.trim(),role_b_name:$('#role_b_name').value.trim(),prompt_template:$('#prompt_template').value,
-multi_roles:$('#multi_roles').value,chat_allowlist:$('#chat_allowlist').value};
+multi_roles:$('#multi_roles').value,chat_allowlist:$('#chat_allowlist').value,
+familysql_url:$('#familysql_url').value.trim(),familysql_token:$('#familysql_token').value.trim(),
+familysql_auto_archive:$('#familysql_auto_archive').checked,familysql_history_limit:+$('#familysql_history_limit').value||0};
 try{await api('/api/config',{method:'POST',body:JSON.stringify(body)});toast('已保存并热重载');loadStatus()}catch(e){toast(e.message,false)}}
 async function testPush(){try{const r=await api('/api/test/push',{method:'POST'});$('#test-result').textContent='推送: '+r.result;toast(r.result==='ok'?'测试消息已发到钉钉':r.result,false)}catch(e){toast(e.message,false)}}
 async function testLLM(){try{const r=await api('/api/test/llm',{method:'POST'});$('#test-result').textContent=r.error?('错误: '+r.error):('LLM 输出:\n'+r.result)}catch(e){toast(e.message,false)}}
