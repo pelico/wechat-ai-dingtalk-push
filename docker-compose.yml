@@ -13,6 +13,8 @@ services:
       - LC_ALL=zh_CN.UTF-8
       - TITLE=WeChat-AI
       - CUSTOM_USER=${CUSTOM_USER:-}
+      # 纯读模式：关闭窗口视觉初始化循环（登录等待期高频截图是 CPU 热点，消息读取走 DB 不需要它）
+      - WECHAT_AI_WINDOW_INIT=0
       - PASSWORD=${PASSWORD:-}
       - AUTO_START_WECHAT=true
       - BOT_ENABLED=true

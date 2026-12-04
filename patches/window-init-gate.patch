@@ -1,0 +1,19 @@
+diff --git a/src/wechat_ai_bot/bot.py b/src/wechat_ai_bot/bot.py
+index df8de84..2d254f2 100644
+--- a/src/wechat_ai_bot/bot.py
++++ b/src/wechat_ai_bot/bot.py
+@@ -227,7 +227,13 @@ class Bot:
+         self._select_message_input_services()
+ 
+         self.is_running = True
+-        self._start_window_init_loop()
++        # [wechat-ai-dingtalk patch] 纯读模式可关闭窗口视觉初始化循环：
++        # RPA 写操作禁用时它唯一的作用是登录等待期的截图轮询（CPU 热点），
++        # 消息读取走 database recovery loop，不依赖窗口状态。
++        if os.getenv("WECHAT_AI_WINDOW_INIT", "1") != "0":
++            self._start_window_init_loop()
++        else:
++            self.logger.info("WECHAT_AI_WINDOW_INIT=0: skip window init loop (read-only mode)")
+         self._start_database_recovery_loop()
+ 
+         for component in self._components:

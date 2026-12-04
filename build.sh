@@ -19,6 +19,15 @@ if grep -q "sqlcipher3-binary" upstream/requirements.txt 2>/dev/null; then
     echo "[patch] 已应用 arm64-sqlcipher.patch"
 fi
 
+# 1.7 纯读模式补丁：窗口视觉初始化循环加开关（WECHAT_AI_WINDOW_INIT=0 跳过）
+#     RPA 写操作禁用时该循环只在登录等待期做高频截图（CPU 热点），消息读取走 DB，不依赖窗口
+if ! grep -q "WECHAT_AI_WINDOW_INIT" upstream/src/wechat_ai_bot/bot.py 2>/dev/null; then
+    git -C upstream apply ../patches/window-init-gate.patch \
+        || git -C upstream apply --3way ../patches/window-init-gate.patch \
+        || echo "[patch] window-init-gate 应用失败（上游可能已变更），继续构建"
+    echo "[patch] 已应用 window-init-gate.patch"
+fi
+
 # 2. 构建 arm64 基础镜像（首次约 20-40 分钟，有 Docker 层缓存后很快）
 docker build -t wechat-ai-base:local upstream
 
