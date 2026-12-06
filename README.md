@@ -87,6 +87,7 @@ IMAGE=ghcr.io/pelico/wechat-ai-dingtalk:latest docker compose up -d
 7. **推送凭据**：GitHub PAT 用一次性 URL 内嵌 push（或自己终端跑 `git push` 输入凭据）；聊天里发过的 token 记得轮换
 8. **家庭对话 vs 非家庭**：推送白名单（chat_allowlist）管推送范围，归档白名单（archive_allowlist）独立管事实库来源，防工作对话污染家庭事实库
 9. **微信登录风险**：容器重启=静默重连（同设备恢复会话），不是新设备扫码；高频重启循环才危险，所以调试全部走 debug.sh
+10. **切号后必须重启 bot**：在 3101 切换微信账号后，bot 监听器仍持有**旧账号**的密钥/消息表句柄——服务循环照常跑，但消息流会**静默空转**（不报错、不更新）。切号后必须 `./debug.sh` 热重启 bot（微信进程不动），重启后看管理台 accounts/keys/contacts 数量翻倍才算接上新号
 
 ## 与上游同步
 
