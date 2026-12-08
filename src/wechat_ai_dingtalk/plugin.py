@@ -148,6 +148,10 @@ class DingTalkPushPlugin(Plugin):
                     text = content.strip() if isinstance(content, str) else ""
                     if len(text) < self.get_plugin_config("min_text_length", 2):
                         rec["detail"] = "长度过滤"
+                    elif self._NON_TEXT_RE.search(text):
+                        # 语音/图片/视频等消息 parsed_content 是 XML 原文，无文本可分析，
+                        # 放行会把 <voicemsg>/<img> 的 XML 串进分析批次和事实候选
+                        rec["detail"] = "非文本消息（语音/图片等），跳过"
                     elif self.get_plugin_config("skip_trivial", True) and self._is_trivial(text):
                         rec["action"] = "trivial"
                         rec["detail"] = "闲聊跳过（已记上下文）"
@@ -224,6 +228,11 @@ class DingTalkPushPlugin(Plugin):
     )
     # 纯符号/emoji/空白（中文字符算 \w，不会被此规则误伤）
     _SYMBOL_ONLY_RE = re.compile(r"[\W_\s]+")
+    # 非文本消息（parsed_content 是 XML 原文）：语音/图片/视频/表情细节/系统通知等
+    _NON_TEXT_RE = re.compile(
+        r"<\?xml|<msg\b|<voicemsg|<img\b|<videomsg|<emoji\b|<sysmsg|<voip",
+        re.IGNORECASE,
+    )
 
     def _is_trivial(self, text: str) -> bool:
         t = (text or "").strip()
