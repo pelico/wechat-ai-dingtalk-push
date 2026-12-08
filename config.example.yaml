@@ -136,14 +136,16 @@ plugins:
     familysql_url: ""
     familysql_token: ""
     familysql_auto_archive: false
-    # ---- 归档降噪（事实库防污染）----
-    # 入库白名单（archive_allowlist）与分析/推送白名单（chat_allowlist）分离：
-    # chat_allowlist 管"哪些会话分析+推送"，archive_allowlist 管"哪些会话进家庭事实库"——
-    # 非家庭对话只推送不污染事实库；留空=跟随推送白名单
-    # archive_min_messages：触发消息不足 N 条的批次不入库；整批合并为一条候选（一次争论=一条待审）
-    # 另有联动规则：LLM 判【无需回应】的寒暄批次自动跳过归档
+    # ---- 归档降噪（事实库防污染，双轨制）----
+    # 分析轨（建议）：聚合批次 → live_reply → 分级推送，只负责"趁你没回给建议"
+    # 归档轨（入库）：所有消息含你的回复进对话段缓冲，双方停顿 archive_silence 秒（互聊中不切分）
+    #   或段长到 archive_max_length 硬顶才结算 → 整段按时间顺序合并 1 条候选，零 LLM 消耗
+    # archive_min_messages 语义 = 段落总消息数（含我的回复）；"一问一答"即满足默认阈值 2
+    # archive_allowlist 留空 = 跟随推送白名单
     archive_allowlist: []
     archive_min_messages: 2
+    archive_silence: 60
+    archive_max_length: 600
 
 openai:
   api_key: ""

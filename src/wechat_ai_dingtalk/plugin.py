@@ -60,9 +60,11 @@ class DingTalkPushPluginConfig(BaseModel):
     # ---- familysql 集成（长期跟踪）----
     familysql_url: str = ""                # 例 http://host.docker.internal:18080；留空=关闭集成
     familysql_token: str = ""              # familysql 的 APP_TOKEN（未设置则不传）
-    familysql_auto_archive: bool = False   # 触发分析的消息自动投递事实候选（status=raw，待你在 familysql 审核入库）
+    familysql_auto_archive: bool = False   # 开启后归档轨自动运行（段落结算 → 事实候选，零 LLM 消耗）
     archive_allowlist: List[str] = []      # 入库白名单：只把这些会话投进事实库；留空=跟随推送白名单
-    archive_min_messages: int = 2          # 归档阈值：触发消息少于该数的批次不入库（合并归档前过滤）
+    archive_min_messages: int = 2          # 归档阈值：段落总消息数（含我的回复）少于该数不入库
+    archive_silence: int = 60              # 归档段静默结算：双方停顿超过该秒数即结算一段（互聊再快也不会切）
+    archive_max_length: int = 600          # 归档段硬顶：单段最长秒数，防极端长聊无限拉长（合并归档前过滤）
 
     # ---- 管理台 ----
     ui_port: int = 8200        # 修改后需重启容器生效
@@ -86,6 +88,8 @@ class DingTalkPushPlugin(Plugin):
         self.stats = {"seen": 0, "pushed": 0, "skipped": 0, "failed": 0}
         # 智能降噪：每会话聚合批次 {chat_id: {msgs, started, last, task}}
         self._bursts = {}
+        # 归档轨：每会话对话段缓冲 {chat_id: {msgs, target, started, task}}（静默结算 → 整段入库）
+        self._segments = {}
         # 启动管理台（独立 daemon 线程，端口改配置需重启容器）
         PluginWebUI(self, int(self.get_plugin_config("ui_port", 8200))).start()
 
@@ -135,6 +139,11 @@ class DingTalkPushPlugin(Plugin):
                 b = self._bursts.get(chat_id)
                 if b:
                     b["last"] = time.time()
+                # 轨道 B：我的回复也进归档段（段落 = 完整对话流，含双方）
+                stext = message.parsed_content.strip() if isinstance(message.parsed_content, str) else ""
+                if stext and len(stext) >= 2 and not self._NON_TEXT_RE.search(stext) \
+                        and self.get_plugin_config("familysql_auto_archive", False):
+                    self._buffer_segment(chat_id, "我", stext, message.create_time, message.target or "")
             elif message.is_chatroom and not self.get_plugin_config("include_chatrooms", False):
                 rec["detail"] = "群聊未开启推送"
             else:
@@ -151,57 +160,56 @@ class DingTalkPushPlugin(Plugin):
                         # 语音/图片/视频等消息 parsed_content 是 XML 原文，无文本可分析，
                         # 放行会把 <voicemsg>/<img> 的 XML 串进分析批次和事实候选
                         rec["detail"] = "非文本消息（语音/图片等），跳过"
-                    elif self.get_plugin_config("skip_trivial", True) and self._is_trivial(text):
-                        rec["action"] = "trivial"
-                        rec["detail"] = "闲聊跳过（已记上下文）"
-                        self.stats["skipped"] += 1
-                        b = self._bursts.get(chat_id)
-                        if b:
-                            b["last"] = time.time()
                     else:
-                        mode = self.get_plugin_config("aggregation_mode", "smart")
-                        fs_url = self.get_plugin_config("familysql_url", "").strip()
-                        if mode == "off" or not fs_url:
-                            # 立即路径（旧行为）：触发控制 → 投递分析
-                            sender = message.real_sender_name or ""
-                            b_name = self.get_plugin_config("role_b_name", "")
-                            multi_roles = [r.strip() for r in self.get_plugin_config("multi_roles", []) if r.strip()]
-                            if b_name:
-                                triggered = sender == b_name
-                                not_triggered_hint = f"非 B（{b_name}）发言，仅记上下文"
-                            elif multi_roles:
-                                triggered = sender in multi_roles
-                                not_triggered_hint = "不在分析名册，仅记上下文"
-                            else:
-                                triggered = True
-                                not_triggered_hint = ""
-                            if not triggered:
-                                rec["detail"] = not_triggered_hint
-                            elif fs_url:
-                                try:
-                                    await asyncio.to_thread(
-                                        self.analyze_via_familysql,
-                                        sender, text, message.target or "", chat_id,
-                                    )
-                                    rec["action"] = "analyzed"
-                                    self.stats["pushed"] += 1
-                                except Exception as e:
-                                    rec["action"] = "failed"
-                                    rec["detail"] = f"familysql 分析失败: {e}"
-                                    self.stats["failed"] += 1
-                            else:
-                                rec["detail"] = "familysql 未配置，仅记录"
-                                self.stats["skipped"] += 1
-                            # familysql 事实候选投递（status=raw，人工审核入库）
-                            if fs_url and triggered and self.get_plugin_config("familysql_auto_archive", False):
-                                await asyncio.to_thread(
-                                    self.archive_to_familysql,
-                                    message.real_sender_name or "", message.target or "", text,
-                                    message.create_time,
-                                )
+                        # 轨道 B：对方文本消息进归档段（trivial 也进段，保证对话流完整）
+                        if self.get_plugin_config("familysql_auto_archive", False):
+                            self._buffer_segment(chat_id, message.real_sender_name or "", text,
+                                                 message.create_time, message.target or "")
+                        if self.get_plugin_config("skip_trivial", True) and self._is_trivial(text):
+                            rec["action"] = "trivial"
+                            rec["detail"] = "闲聊跳过（已记上下文）"
+                            self.stats["skipped"] += 1
+                            b = self._bursts.get(chat_id)
+                            if b:
+                                b["last"] = time.time()
                         else:
-                            # 聚合路径：先缓冲，静默/硬顶后整批分析（见 _buffer_message）
-                            self._buffer_message(rec, chat_id, message, text)
+                            mode = self.get_plugin_config("aggregation_mode", "smart")
+                            fs_url = self.get_plugin_config("familysql_url", "").strip()
+                            if mode == "off" or not fs_url:
+                                # 立即路径（旧行为）：触发控制 → 投递分析
+                                sender = message.real_sender_name or ""
+                                b_name = self.get_plugin_config("role_b_name", "")
+                                multi_roles = [r.strip() for r in self.get_plugin_config("multi_roles", []) if r.strip()]
+                                if b_name:
+                                    triggered = sender == b_name
+                                    not_triggered_hint = f"非 B（{b_name}）发言，仅记上下文"
+                                elif multi_roles:
+                                    triggered = sender in multi_roles
+                                    not_triggered_hint = "不在分析名册，仅记上下文"
+                                else:
+                                    triggered = True
+                                    not_triggered_hint = ""
+                                if not triggered:
+                                    rec["detail"] = not_triggered_hint
+                                elif fs_url:
+                                    try:
+                                        await asyncio.to_thread(
+                                            self.analyze_via_familysql,
+                                            sender, text, message.target or "", chat_id,
+                                        )
+                                        rec["action"] = "analyzed"
+                                        self.stats["pushed"] += 1
+                                    except Exception as e:
+                                        rec["action"] = "failed"
+                                        rec["detail"] = f"familysql 分析失败: {e}"
+                                        self.stats["failed"] += 1
+                                else:
+                                    rec["detail"] = "familysql 未配置，仅记录"
+                                    self.stats["skipped"] += 1
+                                # 归档已移交轨道 B（对话段静默结算），此处不再逐条投递
+                            else:
+                                # 聚合路径：先缓冲，静默/硬顶后整批分析（见 _buffer_message）
+                                self._buffer_message(rec, chat_id, message, text)
         except Exception as e:
             # 关键：插件自身异常绝不抛出，避免中断消息链
             rec["action"] = "failed"
@@ -331,35 +339,7 @@ class DingTalkPushPlugin(Plugin):
                     m["rec"]["detail"] = f"聚合批次({len(non_self)}条)分析完成"
                 self.stats["pushed"] += len(trig)
                 self.logger.info(f"聚合批次分析完成: {target} ({len(non_self)}条)")
-                if self.get_plugin_config("familysql_auto_archive", False):
-                    # 分级归档（减轻审核负担 + 隔离非家庭会话）：
-                    # ① LLM 判【无需回应】的寒暄批次不进事实库
-                    # ② 触发消息数达到 archive_min_messages 才归档
-                    # ③ archive_allowlist 独立控制归档范围（留空跟随推送白名单）
-                    # ④ 整批合并为一条候选，而不是一条消息一条
-                    try:
-                        first_line = (output or "").split("\n", 1)[0]
-                        no_reply = "无需回应" in first_line
-                    except Exception:
-                        no_reply = False
-                    min_n = max(1, int(self.get_plugin_config("archive_min_messages", 2) or 1))
-                    allow = [s.strip() for s in self.get_plugin_config("archive_allowlist", []) if s.strip()]
-                    if no_reply:
-                        self.logger.info("批次判定【无需回应】，跳过事实候选归档")
-                        for m in msgs:
-                            m["rec"]["detail"] += "；寒暄批次未归档"
-                    elif len(trig) < min_n:
-                        self.logger.info(f"触发消息 {len(trig)} 条 < 阈值 {min_n}，跳过归档")
-                        for m in msgs:
-                            m["rec"]["detail"] += f"；触发消息不足 {min_n} 条未归档"
-                    elif allow and target not in allow and chat_id not in allow:
-                        self.logger.info(f"{target} 不在归档白名单，跳过")
-                        for m in msgs:
-                            m["rec"]["detail"] += "；不在归档白名单"
-                    else:
-                        await asyncio.to_thread(self._archive_batch, trig, target)
-                        for m in msgs:
-                            m["rec"]["detail"] += f"；已合并归档（{len(trig)}条→1条候选）"
+                # 归档已移交轨道 B（对话段静默结算），分析批次只负责建议推送
         except Exception as e:
             for m in msgs:
                 m["rec"]["action"] = "failed"
@@ -464,22 +444,81 @@ class DingTalkPushPlugin(Plugin):
         token = self.get_plugin_config("familysql_token", "")
         return {"Authorization": f"Bearer {token}"} if token else {}
 
-    def _archive_batch(self, trig, target):
-        """合并整批触发消息为一条事实候选（status=raw），一次争论=一条待审，不逐条入库。"""
+    # ---------- 轨道 B：归档段结算（完整"事件"，零 LLM 消耗） ----------
+
+    def _buffer_segment(self, chat_id, who, text, create_time, target=""):
+        """对话段缓冲：静默 ≥ archive_silence 或段长 ≥ archive_max_length 时整段结算。
+        互聊期间每条消息重置计时，段落自然拉长到完整事件；双方都停下来（默认 60s）= 一段结束。"""
+        now = time.time()
+        seg = self._segments.get(chat_id)
+        if seg is None:
+            seg = {"msgs": [], "target": target, "started": now, "task": None}
+            self._segments[chat_id] = seg
+        seg["msgs"].append({"who": who, "text": text, "create_time": create_time})
+        silence = max(5, int(self.get_plugin_config("archive_silence", 60) or 60))
+        max_len = max(silence, int(self.get_plugin_config("archive_max_length", 600) or 600))
+        elapsed = now - seg["started"]
+        if elapsed >= max_len:
+            # 硬顶到达：立即结算当前段，当前消息开启新段
+            self._segments.pop(chat_id, None)
+            self.logger.info(f"归档段到达硬顶 {max_len}s，立即结算（{len(seg['msgs'])}条）")
+            asyncio.get_running_loop().create_task(asyncio.to_thread(self._archive_segment, chat_id, seg))
+            self._buffer_segment(chat_id, who, text, create_time, target)
+            return
+        if seg["task"]:
+            seg["task"].cancel()
+        delay = min(silence, max(1, max_len - elapsed))
+        seg["task"] = asyncio.get_running_loop().create_task(self._settle_later(chat_id, delay))
+
+    async def _settle_later(self, chat_id, delay):
+        try:
+            await asyncio.sleep(delay)
+            seg = self._segments.pop(chat_id, None)
+            if seg:
+                await asyncio.to_thread(self._archive_segment, chat_id, seg)
+        except asyncio.CancelledError:
+            pass  # 新消息进来重置了计时 / 插件重载
+
+    def _archive_segment(self, chat_id, seg):
+        """整段对话（含我的回复）按时间顺序合并为一条事实候选（status=raw），零 LLM 消耗。"""
         url = self.get_plugin_config("familysql_url", "").strip().rstrip("/")
-        if not url:
-            return "not_configured"
+        msgs = seg.get("msgs") or []
+        if not url or not msgs:
+            return
+        target = seg.get("target") or ""
+        # 闸门 1：段落总消息数（含我的回复）——"一问一答"即满足默认阈值 2
+        min_n = max(1, int(self.get_plugin_config("archive_min_messages", 2) or 1))
+        if len(msgs) < min_n:
+            self.logger.info(f"归档段仅 {len(msgs)} 条 < 阈值 {min_n}，不入库")
+            return
+        # 闸门 2：入库白名单（留空=跟随推送白名单；段消息只会在推送白名单命中后被缓冲）
+        allow = [s.strip() for s in self.get_plugin_config("archive_allowlist", []) if s.strip()]
+        chat_allow = [s.strip() for s in self.get_plugin_config("chat_allowlist", []) if s.strip()]
+        if allow:
+            if target not in allow and chat_id not in allow:
+                self.logger.info(f"{target} 不在入库白名单，跳过归档段")
+                return
+        elif chat_allow and target not in chat_allow and chat_id not in chat_allow:
+            self.logger.info(f"{target} 不在推送白名单，跳过归档段")
+            return
+        # 合并：按时间顺序拼接完整对话流（who 缺省按我方/对方标注）
         a_name = self.get_plugin_config("role_a_name", "") or "我"
-        senders, lines = [], []
-        for m in trig[:10]:
-            if m["sender"] and m["sender"] not in senders:
-                senders.append(m["sender"])
-            lines.append(f"{m['sender'] or '对方'}：{m['text'][:80]}")
+        people, lines = [], []
+        for m in msgs[:20]:
+            who = (m["who"] or "").strip() or a_name
+            if who == "我":
+                who = a_name
+            if who not in people:
+                people.append(who)
+            lines.append(f"{who}：{m['text'][:100]}")
+        if a_name not in people:
+            people.append(a_name)
+        first_ts = msgs[0].get("create_time")
         body = {
-            "timestamp": datetime.now().isoformat(),
-            "people": ",".join(dict.fromkeys(senders + [a_name])),
+            "timestamp": datetime.fromtimestamp(first_ts).isoformat() if first_ts else datetime.now().isoformat(),
+            "people": ",".join(people),
             "tags": f"微信,{target}",
-            "content": f"[{target}] " + " | ".join(lines),
+            "content": f"[{target}] " + "；".join(lines),
             "status": "raw",
         }
         try:
@@ -488,38 +527,11 @@ class DingTalkPushPlugin(Plugin):
             )
             if resp.status_code == 201:
                 self.logger.info(
-                    f"已投递 familysql 事实候选（合并{len(trig)}条） id={resp.json().get('id')}")
-                return "ok"
-            return f"fail: HTTP {resp.status_code}"
+                    f"归档段已入库（{len(msgs)}条对话→1条候选） id={resp.json().get('id')} [{target}]")
+            else:
+                self.logger.warning(f"归档段投递失败: HTTP {resp.status_code}")
         except Exception as e:
-            self.logger.warning(f"familysql 投递失败: {e}")
-            return f"fail: {e}"
-
-    def archive_to_familysql(self, sender: str, target: str, content: str, create_time) -> str:
-        """投递事实候选：status=raw，severity_self 不填（由人填），valence 留给 familysql 的 AI 建议。"""
-        url = self.get_plugin_config("familysql_url", "").strip().rstrip("/")
-        if not url:
-            return "not_configured"
-        a_name = self.get_plugin_config("role_a_name", "") or "我"
-        people = a_name if not sender or sender == a_name else f"{sender},{a_name}"
-        body = {
-            "timestamp": datetime.fromtimestamp(create_time).isoformat() if create_time else datetime.now().isoformat(),
-            "people": people,
-            "tags": f"微信,{target}",
-            "content": f"[{target}] {sender}：{content[:300]}",
-            "status": "raw",
-        }
-        try:
-            resp = self._session.post(
-                f"{url}/api/events", json=body, headers=self._fs_headers(), timeout=10,
-            )
-            if resp.status_code == 201:
-                self.logger.info(f"已投递 familysql 事实候选 id={resp.json().get('id')}")
-                return "ok"
-            return f"fail: HTTP {resp.status_code}"
-        except Exception as e:
-            self.logger.warning(f"familysql 投递失败: {e}")
-            return f"fail: {e}"
+            self.logger.warning(f"归档段投递失败: {e}")
 
     def test_familysql(self) -> str:
         """管理台连接测试：GET /api/metadata。"""

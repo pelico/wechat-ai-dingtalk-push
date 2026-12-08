@@ -315,7 +315,11 @@ button.ghost{background:none;border:1px solid var(--line);color:var(--fg);border
     </div>
     <div class="row">
       <div><label>入库白名单（只把这些会话投进事实库；留空=跟随推送白名单。防非家庭对话污染事实库）</label><input type="text" id="archive_allowlist"></div>
-      <div><label>归档阈值（触发消息不足 N 条的批次不入库；整批合并为一条候选）</label><input type="number" id="archive_min_messages"></div>
+      <div><label>归档阈值（段落总消息数含我的回复，少于 N 条不入库）</label><input type="number" id="archive_min_messages"></div>
+    </div>
+    <div class="row">
+      <div><label>归档段静默结算（秒）：双方停顿超过该时长即结算一段（互聊中不切分）</label><input type="number" id="archive_silence"></div>
+      <div><label>归档段硬顶（秒）：单段最长观察时长，防极端长聊无限拉长</label><input type="number" id="archive_max_length"></div>
     </div>
     <button class="ghost" id="btn-test-fs" onclick="testFS()">测试 familysql 连接</button> <span id="fs-result" class="hint"></span>
   </div>
@@ -371,6 +375,8 @@ $('#skip_trivial').checked=c.skip_trivial==null?true:!!c.skip_trivial;
 $('#trivial_extra').value=(c.trivial_extra||[]).join(', ');
 $('#archive_allowlist').value=(c.archive_allowlist||[]).join(', ');
 $('#archive_min_messages').value=c.archive_min_messages==null?2:c.archive_min_messages;
+$('#archive_silence').value=c.archive_silence==null?60:c.archive_silence;
+$('#archive_max_length').value=c.archive_max_length==null?600:c.archive_max_length;
 api('/api/chats').then(d=>{const el=$('#chat-list');
 el.innerHTML=(d.chats||[]).map(c=>`<span style="display:inline-flex;align-items:center;gap:4px;border:1px solid var(--line);border-radius:8px;padding:3px 8px">
 <button class="ghost" style="padding:2px 6px;font-size:12px;border:none" onclick="addAllow('${esc(c.chat_id)}')" title="加入白名单：${esc(c.chat_id)}">${esc(c.name)} (${c.count})</button>
@@ -399,6 +405,7 @@ aggregation_mode:$('#aggregation_mode').value,aggregation_min_wait:+$('#aggregat
 aggregation_max_wait:+$('#aggregation_max_wait').value||90,skip_trivial:$('#skip_trivial').checked,
 trivial_extra:$('#trivial_extra').value,archive_allowlist:$('#archive_allowlist').value,
 archive_min_messages:+$('#archive_min_messages').value||2,
+archive_silence:+$('#archive_silence').value||60,archive_max_length:+$('#archive_max_length').value||600,
 familysql_url:$('#familysql_url').value.trim(),familysql_token:$('#familysql_token').value.trim(),
 familysql_auto_archive:$('#familysql_auto_archive').checked};
 try{await api('/api/config',{method:'POST',body:JSON.stringify(body)});toast('已保存并热重载');loadStatus()}catch(e){toast(e.message,false)}}
