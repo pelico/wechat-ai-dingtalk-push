@@ -61,8 +61,7 @@ class DingTalkPushPluginConfig(BaseModel):
     familysql_url: str = ""                # 例 http://host.docker.internal:18080；留空=关闭集成
     familysql_token: str = ""              # familysql 的 APP_TOKEN（未设置则不传）
     familysql_auto_archive: bool = False   # 触发分析的消息自动投递事实候选（status=raw，待你在 familysql 审核入库）
-    familysql_history_limit: int = 10      # 分析时注入同名角色的历史事实条数（0=不注入）
-    archive_allowlist: List[str] = []      # 归档白名单：只把这些会话投进事实库；留空=跟随推送白名单
+    archive_allowlist: List[str] = []      # 入库白名单：只把这些会话投进事实库；留空=跟随推送白名单
     archive_min_messages: int = 2          # 归档阈值：触发消息少于该数的批次不入库（合并归档前过滤）
 
     # ---- 管理台 ----
@@ -427,16 +426,14 @@ class DingTalkPushPlugin(Plugin):
     def _post_live(self, messages: List[dict], target: str, chat_key: str = "") -> str:
         """投递 familysql live_reply：分析与钉钉推送出口都在 familysql 侧完成。
         prompt 与 LLM 配置都在 familysql 侧管理（mode_prompts / llm_profiles），
-        chat_key 命中 familysql 的对话背景时自动叠加专属背景。"""
+        chat_key 命中 familysql 的对话背景时自动叠加专属背景。
+        事实库背景由 familysql 自动三通道召回（近因/主题/冲突），插件不再传 facts。"""
         url = self.get_plugin_config("familysql_url", "").strip().rstrip("/")
         if not url:
             return ""
-        # 长期事实（人工确认过的，familysql 的核心资产）
-        facts = self.fetch_familysql_context()
         body = {
             "participants": self._analysis_participants(),
             "messages": messages,
-            "facts": facts,
             "chat_key": chat_key or target,
             "meta": {"source": "wechat-plugin", "chat": target},
         }
@@ -466,41 +463,6 @@ class DingTalkPushPlugin(Plugin):
     def _fs_headers(self) -> dict:
         token = self.get_plugin_config("familysql_token", "")
         return {"Authorization": f"Bearer {token}"} if token else {}
-
-    def fetch_familysql_context(self) -> List[str]:
-        """拉取同名角色的历史事实（人工确认过的），作为 LLM 的长期背景。"""
-        url = self.get_plugin_config("familysql_url", "").strip().rstrip("/")
-        limit = int(self.get_plugin_config("familysql_history_limit", 0) or 0)
-        if not url or limit <= 0:
-            return []
-        b_name = self.get_plugin_config("role_b_name", "")
-        multi_roles = [r.strip() for r in self.get_plugin_config("multi_roles", []) if r.strip()]
-        a_name = self.get_plugin_config("role_a_name", "")
-        if b_name:
-            names = [b_name]
-        elif multi_roles:
-            names = multi_roles
-        elif a_name:
-            names = [a_name]
-        else:
-            names = []
-        lines, seen = [], set()
-        for name in names[:5]:
-            try:
-                resp = self._session.get(
-                    f"{url}/api/events", params={"people": name},
-                    headers=self._fs_headers(), timeout=10,
-                )
-                resp.raise_for_status()
-                for ev in (resp.json() or [])[:limit]:
-                    line = f"[{str(ev.get('timestamp', ''))[:10]}|{ev.get('valence') or '—'}] {ev.get('content', '')[:100]}"
-                    if line in seen:
-                        continue
-                    seen.add(line)
-                    lines.append(f"({name}) {line}")
-            except Exception as e:
-                self.logger.warning(f"familysql 查询 {name} 失败: {e}")
-        return lines[:limit]
 
     def _archive_batch(self, trig, target):
         """合并整批触发消息为一条事实候选（status=raw），一次争论=一条待审，不逐条入库。"""

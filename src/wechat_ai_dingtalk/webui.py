@@ -311,11 +311,10 @@ button.ghost{background:none;border:1px solid var(--line);color:var(--fg);border
       <div><label>APP_TOKEN（familysql 未设鉴权可留空）</label><input type="password" id="familysql_token"></div>
     </div>
     <div class="row">
-      <div><label>分析时注入长期事实条数（0=不注入）</label><input type="number" id="familysql_history_limit"></div>
       <div><label class="check" style="margin-top:20px"><input type="checkbox" id="familysql_auto_archive"> 自动投递事实候选（status=raw，待审核）</label></div>
     </div>
     <div class="row">
-      <div><label>归档白名单（只把这些会话投进事实库；留空=跟随推送白名单。防非家庭对话污染事实库）</label><input type="text" id="archive_allowlist"></div>
+      <div><label>入库白名单（只把这些会话投进事实库；留空=跟随推送白名单。防非家庭对话污染事实库）</label><input type="text" id="archive_allowlist"></div>
       <div><label>归档阈值（触发消息不足 N 条的批次不入库；整批合并为一条候选）</label><input type="number" id="archive_min_messages"></div>
     </div>
     <button class="ghost" id="btn-test-fs" onclick="testFS()">测试 familysql 连接</button> <span id="fs-result" class="hint"></span>
@@ -363,7 +362,6 @@ $('#include_chatrooms').checked=!!c.include_chatrooms;
 $('#role_a_name').value=c.role_a_name||'';$('#role_b_name').value=c.role_b_name||'';
 $('#multi_roles').value=(c.multi_roles||[]).join(', ');
 $('#familysql_url').value=c.familysql_url||'';$('#familysql_token').value=c.familysql_token||'';
-$('#familysql_history_limit').value=c.familysql_history_limit==null?10:c.familysql_history_limit;
 $('#familysql_auto_archive').checked=!!c.familysql_auto_archive;
 $('#chat_allowlist').value=(c.chat_allowlist||[]).join(', ');
 $('#aggregation_mode').value=c.aggregation_mode||'smart';
@@ -402,7 +400,7 @@ aggregation_max_wait:+$('#aggregation_max_wait').value||90,skip_trivial:$('#skip
 trivial_extra:$('#trivial_extra').value,archive_allowlist:$('#archive_allowlist').value,
 archive_min_messages:+$('#archive_min_messages').value||2,
 familysql_url:$('#familysql_url').value.trim(),familysql_token:$('#familysql_token').value.trim(),
-familysql_auto_archive:$('#familysql_auto_archive').checked,familysql_history_limit:+$('#familysql_history_limit').value||0};
+familysql_auto_archive:$('#familysql_auto_archive').checked};
 try{await api('/api/config',{method:'POST',body:JSON.stringify(body)});toast('已保存并热重载');loadStatus()}catch(e){toast(e.message,false)}}
 document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('on'));b.classList.add('on');
 S.tab=b.dataset.t;$('#tab-msg').style.display=S.tab==='msg'?'':'none';$('#tab-cfg').style.display=S.tab==='cfg'?'':'none';

@@ -131,13 +131,15 @@ plugins:
     multi_roles: []
     # ---- familysql 集成（AI 分析与钉钉推送出口统一在 familysql）----
     # url 例：http://host.docker.internal:18080（familysql 跑在本机另一容器时）
+    # 分析时事实库背景由 familysql 自动三通道召回（近因/主题/冲突），插件不传 facts
     # 自动投递的事实候选 status=raw，需在 familysql 审核入库；severity_self 永不自动填写
     familysql_url: ""
     familysql_token: ""
     familysql_auto_archive: false
-    familysql_history_limit: 10
     # ---- 归档降噪（事实库防污染）----
-    # archive_allowlist：只把这些会话投进事实库（留空=跟随推送白名单）——非家庭对话不进事实库
+    # 入库白名单（archive_allowlist）与分析/推送白名单（chat_allowlist）分离：
+    # chat_allowlist 管"哪些会话分析+推送"，archive_allowlist 管"哪些会话进家庭事实库"——
+    # 非家庭对话只推送不污染事实库；留空=跟随推送白名单
     # archive_min_messages：触发消息不足 N 条的批次不入库；整批合并为一条候选（一次争论=一条待审）
     # 另有联动规则：LLM 判【无需回应】的寒暄批次自动跳过归档
     archive_allowlist: []
