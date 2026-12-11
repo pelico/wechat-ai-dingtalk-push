@@ -170,11 +170,12 @@ class DingTalkPushPlugin(Plugin):
         ts = ""
         if message.create_time:
             ts = datetime.fromtimestamp(message.create_time).astimezone().isoformat(timespec="seconds")
-        # source_id：本地库主键最稳；退而求其次服务器 ID；都没有则按内容合成（幂等去重仍成立）
-        if message.local_id:
-            source_id = f"local-{message.local_id}"
-        elif message.server_id:
+        # source_id：服务器 ID 最稳；本地库主键在分库/重装后可能重复，会被 familysql 去重
+        # 静默丢弃，所以只作备选；都没有则按内容合成（幂等去重仍成立）
+        if message.server_id:
             source_id = f"srv-{message.server_id}"
+        elif message.local_id:
+            source_id = f"local-{message.local_id}"
         else:
             digest = hashlib.sha1(
                 f"{chat_key}|{ts}|{sender}|{content}".encode("utf-8", "ignore")).hexdigest()[:16]
@@ -233,19 +234,31 @@ class DingTalkPushPlugin(Plugin):
         buf, self._buf = self._buf, []
         try:
             result = await asyncio.to_thread(self._post_batch, [it for it, _ in buf])
-            for _, rec in buf:
-                rec["action"] = "delivered"
-                rec["detail"] = "已投递资料池"
+            invalid_ids = set(result.get("invalid_ids") or [])
+            for it, rec in buf:
+                if it.get("source_id") in invalid_ids:
+                    # familysql 拒收的条目：永久无效（如时间戳无法解析），重试无意义，不标已投递
+                    rec["action"] = "failed"
+                    rec["detail"] = "familysql 判为无效条目（不重试）"
+                else:
+                    rec["action"] = "delivered"
+                    rec["detail"] = "已投递资料池"
             self.stats["delivered"] += int(result.get("received", 0))
             self.stats["duplicated"] += int(result.get("duplicated", 0))
+            self.stats["skipped"] += int(result.get("invalid", 0))
             self.logger.info(
-                f"资料池投递完成: 入池 {result.get('received', 0)} 重复 {result.get('duplicated', 0)}")
+                f"资料池投递完成: 入池 {result.get('received', 0)} 重复 {result.get('duplicated', 0)}"
+                + (f" 无效 {result.get('invalid', 0)}" if result.get("invalid") else ""))
             # 成功后择机补投历史队列（不阻塞消息链）
             asyncio.get_running_loop().create_task(asyncio.to_thread(self._retry_queue))
         except Exception as e:
             self._save_to_queue(buf, e)
         finally:
             self._flushing = False
+            # 投递进行中到达的新消息不会重触发计时器（旧计时器已 fire 且 done=False 挡住了新建），
+            # 缓冲里还压着消息就立刻补一轮 flush，否则要等下一条消息才发，期间重启就丢了
+            if self._buf and (self._flush_task is None or self._flush_task.done()):
+                self._flush_task = asyncio.get_running_loop().create_task(self._flush_later(1))
 
     def _post_batch(self, items: list) -> dict:
         url = self.get_plugin_config("familysql_url", "").strip().rstrip("/")
@@ -286,7 +299,8 @@ class DingTalkPushPlugin(Plugin):
             self.logger.error(f"落盘队列失败，丢弃 {len(buf)} 条: {e}")
 
     def _retry_queue(self) -> int:
-        """补投磁盘队列。成功清空文件；失败保留原文件等待下次。返回补投条数。"""
+        """补投磁盘队列。只删本次成功投递的条目（按 source_id 对应），
+        补投期间新写入的失败消息保留在文件里。返回补投条数。"""
         path = self.get_plugin_config("inbox_queue_path", "/config/inbox_queue.jsonl").strip()
         if not os.path.exists(path):
             return 0
@@ -295,12 +309,40 @@ class DingTalkPushPlugin(Plugin):
                 lines = [l for l in f if l.strip()]
             if not lines:
                 return 0
-            items = [json.loads(l) for l in lines]
+            items, bad_lines = [], []
+            delivered_ids = set()
+            for l in lines:
+                try:
+                    it = json.loads(l)
+                    items.append(it)
+                    delivered_ids.add(it.get("source_id"))
+                except Exception:
+                    # 坏行不投递也不删除：留在文件里，避免一条坏行卡死整队
+                    bad_lines.append(l)
+            if not items:
+                return 0
             self._post_batch(items)
-            os.remove(path)
-            self.stats["queued"] = 0
+            # 成功：重读当前文件，剔除已投递条目对应的行，其余保留
+            with open(path, "r", encoding="utf-8") as f:
+                current = [l for l in f if l.strip()]
+            remaining = []
+            for l in current:
+                try:
+                    sid = json.loads(l).get("source_id")
+                except Exception:
+                    remaining.append(l)  # 坏行保留
+                    continue
+                if sid not in delivered_ids:
+                    remaining.append(l)
+            if bad_lines:
+                self.logger.warning(f"磁盘队列存在 {len(bad_lines)} 条坏行，已保留待人工处理")
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write("\n".join(remaining) + ("\n" if remaining else ""))
+            os.replace(tmp, path)
+            self.stats["queued"] = len(remaining)
             self.stats["delivered"] += len(items)
-            self.logger.info(f"磁盘队列补投成功（{len(items)}条）")
+            self.logger.info(f"磁盘队列补投成功（{len(items)}条，文件余 {len(remaining)} 条）")
             return len(items)
         except Exception as e:
             self.logger.warning(f"磁盘队列补投失败（保留文件下次再试）: {e}")
