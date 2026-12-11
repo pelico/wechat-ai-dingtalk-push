@@ -479,7 +479,11 @@ class LinuxDatabaseService:
 
         自己发出的私聊消息在 Message 对象上只有自身联系人，拿不到会话归属；
         用消息表反查 Name2Id 映射即可确定这场会话属于哪个联系人。
+        注意：消息行里的 db_path 是字符串，映射表 key 是 Path，需归一。
         """
+        from pathlib import Path as _Path
+        if not isinstance(db_path, _Path):
+            db_path = _Path(str(db_path))
         with self._lock:
             return self._table_username_map.get((db_path, table_name), "")
 
