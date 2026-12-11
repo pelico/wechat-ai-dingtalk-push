@@ -45,8 +45,8 @@ class DingTalkPushPluginConfig(BaseModel):
     # ---- 资料池投递（familysql）----
     familysql_url: str = ""            # 例 http://host.docker.internal:18080；留空=只记录不投递
     familysql_token: str = ""          # familysql 的 APP_TOKEN（未设置则不传）
-    inbox_batch_size: int = 20         # 缓冲满 N 条即批量投递 POST /api/inbox
-    inbox_flush_interval: int = 30     # 不足一批时最长等待秒数（低频聊天也最多延迟 30s 入池）
+    inbox_batch_size: int = 1          # 缓冲满 N 条即投递；1 = 收到即投（桥是纯中转，攒批延迟没有语义价值）
+    inbox_flush_interval: int = 3      # 兜底秒数（仅当 batch_size>1 时有意义）；失败落盘队列择机重试
     inbox_queue_path: str = "/config/inbox_queue.jsonl"  # 投递失败落盘队列（/config 卷持久化）
     inbox_queue_max: int = 5000        # 磁盘队列容量上限（条），超出丢最旧的
 
