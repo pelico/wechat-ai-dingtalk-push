@@ -114,7 +114,10 @@ class DingTalkPushPlugin(Plugin):
                "action": "skipped", "detail": "", "role": "other", "chat_id": ""}
         try:
             message = context.get_message()
+            # 会话归属：群聊用群 ID；自己发的私聊消息 contact 是自己，
+            # 用框架反查的 session_username（对方 wxid）归到同一场会话；其余用联系人
             chat_id = (message.room.username if message.room else None) \
+                or (getattr(message, "session_username", "") if message.is_self else "") \
                 or (message.contact.username if message.contact else "") or ""
             rec.update({
                 "time": message.str_time,
