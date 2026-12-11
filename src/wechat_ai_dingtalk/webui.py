@@ -48,6 +48,7 @@ class PluginWebUI:
         app.router.add_get("/api/config", self._get_config)
         app.router.add_post("/api/config", self._set_config)
         app.router.add_post("/api/test-familysql", self._test_familysql)
+        app.router.add_post("/api/flush-now", self._flush_now)
         runner = web.AppRunner(app)
         await runner.setup()
         site = web.TCPSite(runner, "0.0.0.0", self.port)
@@ -91,6 +92,7 @@ class PluginWebUI:
             "total_failed": s["failed"],
             "queue_watermark": s["queued"],
             "queue_dropped": s["dropped"],
+            "buffer_size": len(self.plugin._buf),
             "history_size": len(h),
         })
 
@@ -144,6 +146,13 @@ class PluginWebUI:
             return web.json_response({"error": f"保存失败: {e}"}, status=500)
         self.logger.info("配置已通过管理台更新并热重载")
         return web.json_response({"ok": True, "config": validated.model_dump()})
+
+    async def _flush_now(self, request):
+        if err := self._guard(request):
+            return err
+        # 阻塞投递放线程池，避免卡 aiohttp 事件循环
+        result = await asyncio.to_thread(self.plugin.flush_now_sync)
+        return web.json_response(result)
 
     async def _test_familysql(self, request):
         if err := self._guard(request):
@@ -264,9 +273,12 @@ function api(path,opt={}){return fetch(path,{...opt,headers:{'Content-Type':'app
 function dot(b){return `<span class="dot" style="background:${b?'var(--ok)':'var(--dim)'}"></span>`}
 async function loadStatus(){try{const s=await api('/api/status');
 const q=s.queue_watermark>0?`<div class="chip">⚠️ 待发队列 <b>${s.queue_watermark}</b> 条（失败落盘，会自动补投）</div>`:'';
+const buf=s.buffer_size>0?`<div class="chip">📦 缓冲 <b>${s.buffer_size}</b> 条 <button class="ghost" style="padding:1px 8px;font-size:12px" onclick="flushNow()">立即投递</button></div>`:'';
 $('#chips').innerHTML=`<div class="chip">运行 ${Math.floor(s.uptime_seconds/60)} 分钟</div>
 <div class="chip">${dot(s.fs_configured)}资料池 <b>${s.fs_configured?'familysql 已配置':'未配置(仅记录不投递)'}</b></div>
-<div class="chip">收到 <b>${s.total_seen}</b> · 入池 <b>${s.total_delivered}</b> · 重复 <b>${s.total_duplicated}</b> · 未投递 <b>${s.total_skipped}</b> · 失败 <b>${s.total_failed}</b>${s.queue_dropped?` · 落盘丢弃 <b>${s.queue_dropped}</b>`:''}</div>${q}`}catch(e){}}
+<div class="chip">收到 <b>${s.total_seen}</b> · 入池 <b>${s.total_delivered}</b> · 重复 <b>${s.total_duplicated}</b> · 未投递 <b>${s.total_skipped}</b> · 失败 <b>${s.total_failed}</b>${s.queue_dropped?` · 落盘丢弃 <b>${s.queue_dropped}</b>`:''}</div>${q}${buf}`}catch(e){}}
+async function flushNow(){try{const r=await api('/api/flush-now',{method:'POST'});
+if(r.error){toast('投递失败，已落盘队列: '+r.error,false)}else{toast(r.flushed?`已投递 ${r.flushed} 条（入池 ${r.received}）`:'缓冲为空')}loadStatus()}catch(e){toast('请求失败: '+e.message,false)}}
 async function loadMsgs(){try{const d=await api('/api/messages?limit=200');const m=d.messages||[];
 $('#msg-count').textContent=`共 ${m.length} 条（内存保留最近 500 条）`;
 $('#msgs').innerHTML=m.length?m.map(x=>`<tr><td>${x.time||''}</td><td>${esc((x.target||'')+(x.role==='self'?' (我发出)':(x.sender&&x.sender!==x.target?' ← '+x.sender:'')))}</td><td>${x.type||''}</td><td>${esc((x.content||'').slice(0,120))}</td><td><span class="tag ${x.action}">${x.action==='delivered'?'已入池':x.action==='queued'?'待投递':x.action==='failed'?'失败':x.action==='self'?'自己发送':'未投递'}</span>${x.detail?`<div class="hint">${esc(x.detail)}</div>`:''}</td></tr>`).join(''):'<tr><td colspan="5" class="empty">暂无消息</td></tr>'}catch(e){}}

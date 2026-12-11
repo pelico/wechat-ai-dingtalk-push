@@ -260,6 +260,32 @@ class DingTalkPushPlugin(Plugin):
             if self._buf and (self._flush_task is None or self._flush_task.done()):
                 self._flush_task = asyncio.get_running_loop().create_task(self._flush_later(1))
 
+    def flush_now_sync(self) -> dict:
+        """管理台"立即投递"：同步投递当前缓冲（独立于 bot 事件循环的线程调用）。
+        与 bot 循环里的 _flush 并发时最坏情况是重复投递一批，familysql 按消息 ID 去重兜底。"""
+        if not self._buf:
+            return {"flushed": 0}
+        buf, self._buf = self._buf, []
+        try:
+            result = self._post_batch([it for it, _ in buf])
+            invalid_ids = set(result.get("invalid_ids") or [])
+            for it, rec in buf:
+                if it.get("source_id") in invalid_ids:
+                    rec["action"] = "failed"
+                    rec["detail"] = "familysql 判为无效条目（不重试）"
+                else:
+                    rec["action"] = "delivered"
+                    rec["detail"] = "已投递资料池（手动触发）"
+            self.stats["delivered"] += int(result.get("received", 0))
+            self.stats["duplicated"] += int(result.get("duplicated", 0))
+            self.stats["skipped"] += int(result.get("invalid", 0))
+            self.logger.info(f"手动投递完成: 入池 {result.get('received', 0)}（{len(buf)} 条）")
+            return {"flushed": len(buf), "received": int(result.get("received", 0)),
+                    "duplicated": int(result.get("duplicated", 0)), "invalid": int(result.get("invalid", 0))}
+        except Exception as e:
+            self._save_to_queue(buf, e)
+            return {"flushed": 0, "queued": len(buf), "error": str(e)[:200]}
+
     def _post_batch(self, items: list) -> dict:
         url = self.get_plugin_config("familysql_url", "").strip().rstrip("/")
         resp = self._session.post(f"{url}/api/inbox", json=items,
