@@ -147,7 +147,7 @@ def main() -> None:
         print(f"[info] 会话白名单: {len(hc.ALLOW_CHATS)} 个")
     print("[info] 只读模式：仅调用 wechatauto.db 读库 API")
     try:
-        hc.run_loop(db, state, deliver=deliver,
+        hc.run_loop(db, state, deliver=deliver, config_fn=bridge_app.config_public,
                     dry_run=args.dry_run, once=args.once, force_full=args.force_full)
     finally:
         server.should_exit = True

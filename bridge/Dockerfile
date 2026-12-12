@@ -5,6 +5,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app.py .
+COPY familysql.py .
 COPY static/ ./static/
 RUN mkdir -p /app/data
 

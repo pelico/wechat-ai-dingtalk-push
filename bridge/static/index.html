@@ -43,6 +43,29 @@
   .empty { text-align: center; color: #86909c; padding: 80px 20px; font-size: 14px; line-height: 2; }
   .empty code { background: #fff; border: 1px solid #e4e6eb; padding: 2px 6px; border-radius: 4px; font-size: 12px; }
   .loadmore { text-align: center; margin: 12px 0; }
+  .msg .dtag { font-size: 11px; border-radius: 4px; padding: 1px 7px; }
+  .dtag.ok { background: #e8f7ec; color: #0a7d38; }
+  .dtag.pending { background: #e8f3ff; color: #1559b3; }
+  .dtag.queued { background: #ecebff; color: #4338ca; }
+  .dtag.skipped, .dtag.off { background: #f2f3f5; color: #86909c; }
+  .dtag.fail { background: #fde8e8; color: #c0392b; }
+  button.mini { font-size: 12px; padding: 2px 10px; }
+  .overlay { position: fixed; inset: 0; background: rgba(0,0,0,.35); display: flex; align-items: flex-start; justify-content: center; padding: 40px 16px; z-index: 50; }
+  .overlay[hidden] { display: none; }
+  .modal { background: #fff; border-radius: 12px; width: 640px; max-width: 96vw; max-height: 86vh; overflow-y: auto; padding: 20px 24px; }
+  .modal h2 { font-size: 16px; margin-bottom: 4px; }
+  .modal .hint { font-size: 12px; color: #86909c; margin-bottom: 12px; line-height: 1.7; }
+  .modal fieldset { border: 1px solid #e4e6eb; border-radius: 8px; margin-bottom: 14px; padding: 12px 14px; }
+  .modal legend { font-size: 13px; color: #4e5969; padding: 0 6px; font-weight: 600; }
+  .modal label { display: block; font-size: 12px; color: #86909c; margin: 10px 0 4px; }
+  .modal input[type=text], .modal input[type=number] { width: 100%; font-size: 13px; padding: 7px 10px; border: 1px solid #e4e6eb; border-radius: 6px; outline: none; }
+  .modal input:focus { border-color: #1559b3; }
+  .modal .row { display: flex; gap: 10px; }
+  .modal .row > div { flex: 1; }
+  .modal .check { display: flex; align-items: center; gap: 8px; font-size: 13px; padding: 3px 0; color: #1f2329; }
+  .modal .check .cnt { color: #86909c; font-size: 12px; margin-left: auto; }
+  .modal .actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 6px; }
+  .wlbox { max-height: 220px; overflow-y: auto; border: 1px solid #e4e6eb; border-radius: 6px; padding: 6px 10px; }
 </style>
 </head>
 <body>
@@ -50,8 +73,11 @@
   <h1>微信只读桥</h1>
   <span class="badge" id="status">连接中…</span>
   <span class="badge warn" id="hb" hidden></span>
+  <span class="badge off" id="fsChip" hidden></span>
+  <button class="mini" id="flushBtn" onclick="flushNow()" hidden>⬆ 立即投递</button>
   <span class="spacer"></span>
   <span class="stat" id="stat">消息 0 · 会话 0</span>
+  <button onclick="openSettings()">⚙ 设置</button>
   <button id="soundBtn" onclick="toggleSound()">🔔 提示音关</button>
   <button onclick="exportData('json')">导出 JSON</button>
   <button onclick="exportData('csv')">导出 CSV</button>
@@ -63,6 +89,38 @@
   <span id="typeChips" style="display:flex;gap:8px;flex-wrap:wrap"></span>
   <span class="spacer"></span>
   <span class="stat" id="filterInfo"></span>
+</div>
+<div class="overlay" id="settings" hidden>
+  <div class="modal">
+    <h2>设置</h2>
+    <div class="hint">保存即热重载：白名单由采集器每轮拉取生效；familysql 参数立即生效（与 master 管理台同构）。</div>
+    <fieldset>
+      <legend>会话白名单（采集过滤）</legend>
+      <div class="hint">不勾选任何会话 = 收全部；勾选后只收勾选的会话。</div>
+      <div style="margin-bottom:6px"><button class="mini" onclick="wlAll(true)">全选</button> <button class="mini" onclick="wlAll(false)">清空</button></div>
+      <div class="wlbox" id="wlList"></div>
+    </fieldset>
+    <fieldset>
+      <legend>familysql 资料池推送</legend>
+      <div class="check"><input type="checkbox" id="cfgFsEnabled"><span>启用推送（未启用/未配置时消息仅入面板缓存，不投递）</span></div>
+      <label>服务地址（如 http://192.168.1.10:18080）</label>
+      <input type="text" id="cfgFsUrl" placeholder="http://…:18080">
+      <label>Token（APP_TOKEN。留空 = 不修改；输入一个空格 = 清除）</label>
+      <input type="text" id="cfgFsToken" placeholder="留空保持不变">
+      <div class="row">
+        <div><label>批量大小（条/批）</label><input type="number" id="cfgBatch" min="1" max="200"></div>
+        <div><label>最长等待（秒，不足一批延迟入池）</label><input type="number" id="cfgFlushIv" min="0" max="3600"></div>
+        <div><label>磁盘队列上限（条，超出丢最旧）</label><input type="number" id="cfgQueueMax" min="100"></div>
+      </div>
+      <div class="hint" id="cfgFsInfo" style="margin:8px 0 0"></div>
+    </fieldset>
+    <div class="actions">
+      <button onclick="testFamilysql()" title="测试的是已保存的配置；刚改的参数请先保存">测试连接</button>
+      <button onclick="closeSettings()">取消</button>
+      <button class="on" onclick="saveSettings()">保存</button>
+    </div>
+    <div class="hint" id="testResult" style="margin-top:8px"></div>
+  </div>
 </div>
 <main>
   <aside>
@@ -189,6 +247,26 @@ function renderStats(s, windowTotal) {
   const age = s.server_now - s.last_ingest_at;
   if (age > 120) { hb.hidden = false; hb.textContent = `采集器心跳 ${Math.floor(age / 60)} 分钟前`; }
   else { hb.hidden = false; hb.className = 'badge'; hb.textContent = `采集器心跳 ${age}s 前`; }
+  // familysql 投递链路状态（与 master 管理台同语义）
+  const fsChip = $('fsChip'), flushBtn = $('flushBtn');
+  if (s.fs_configured) {
+    fsChip.hidden = false; fsChip.className = 'badge';
+    fsChip.textContent = `familysql 已投递 ${s.fs_delivered || 0}` + (s.fs_failed ? ` · 失败 ${s.fs_failed}` : '');
+  } else {
+    fsChip.hidden = false; fsChip.className = 'badge off';
+    fsChip.textContent = 'familysql 未配置（仅记录不投递）';
+  }
+  const q = (s.buffer_size || 0) + (s.queue_watermark || 0);
+  flushBtn.hidden = !q;
+  if (q) flushBtn.textContent = `⬆ 立即投递 ${q}`;
+}
+function deliveryTag(m) {
+  const d = (m.delivery || {}).familysql;
+  if (!d || d === 'off') return '';
+  const map = { ok: '已投递', pending: '待投递', queued: '落盘队列', skipped: '跳过', fail: '失败' };
+  const cls = { ok: 'ok', pending: 'pending', queued: 'queued', skipped: 'skipped' }[d] || 'fail';
+  const tip = (m.delivery || {}).detail || '';
+  return `<span class="dtag ${cls}" title="${esc(tip)}">${map[d] || esc(d)}</span>`;
 }
 function render() {
   const feed = $('feed');
@@ -204,7 +282,7 @@ function render() {
     if (d !== day) { day = d; html += `<div class="day"><span>${esc(d)}</span></div>`; }
     const isNew = (m.received_at || 0) > ackedRecv;
     html += `<div class="msg${isNew ? ' new' : ''}">
-      <div class="meta"><span class="sender">${esc(m.sender_name || m.sender_username || m.sender_id || '?')}</span><span class="type">${esc(m.type || 'text')}</span><span>${esc(fmtTime(m.create_time))}</span><span>${esc(m.user_name || m.user || '')}</span></div>
+      <div class="meta"><span class="sender">${esc(m.sender_name || m.sender_username || m.sender_id || '?')}</span><span class="type">${esc(m.type || 'text')}</span>${deliveryTag(m)}<span>${esc(fmtTime(m.create_time))}</span><span>${esc(m.user_name || m.user || '')}</span></div>
       <div class="content">${esc(m.content || '')}</div>
     </div>`;
   }
@@ -268,6 +346,77 @@ async function exportData(fmt) {
   a.click();
   URL.revokeObjectURL(a.href);
 }
+// ---------- 设置（白名单 + familysql 推送，与 master 管理台同构） ----------
+function toast(msg, ok = true) {
+  const t = document.createElement('div');
+  t.textContent = msg;
+  t.style.cssText = `position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:${ok ? '#0a7d38' : '#c0392b'};color:#fff;font-size:13px;padding:8px 16px;border-radius:8px;z-index:99;box-shadow:0 4px 12px rgba(0,0,0,.2)`;
+  document.body.appendChild(t);
+  setTimeout(() => t.remove(), 3000);
+}
+async function openSettings() {
+  try {
+    const [ch, cfg] = await Promise.all([api('/api/chats'), api('/api/config')]);
+    const wlSet = new Set(ch.filter_all ? [] : (ch.whitelist || []));
+    const box = $('wlList');
+    box.innerHTML = '';
+    for (const c of (ch.chats || [])) {
+      const checked = !ch.filter_all && wlSet.has(c.chat_id);
+      const el = document.createElement('label');
+      el.className = 'check';
+      el.innerHTML = `<input type="checkbox" value="${esc(c.chat_id)}"${checked ? ' checked' : ''}>` +
+        `<span>${esc(c.name)}</span><span class="cnt">${esc(c.chat_id)}${c.count ? ' · ' + c.count + ' 条' : ''}</span>`;
+      box.appendChild(el);
+    }
+    $('cfgFsEnabled').checked = !!cfg.familysql_enabled;
+    $('cfgFsUrl').value = cfg.familysql_url || '';
+    $('cfgFsToken').value = '';
+    $('cfgFsToken').placeholder = cfg.token_set ? '已设置（留空 = 不修改）' : '未设置（留空 = 不修改）';
+    $('cfgBatch').value = cfg.inbox_batch_size ?? 20;
+    $('cfgFlushIv').value = cfg.inbox_flush_interval ?? 30;
+    $('cfgQueueMax').value = cfg.inbox_queue_max ?? 5000;
+    $('cfgFsInfo').textContent = (cfg.token_set ? 'token 已配置。' : 'token 未配置。') +
+      '测试连接验证的是已保存的配置；刚改的参数请先保存。';
+    $('testResult').textContent = '';
+    $('settings').hidden = false;
+  } catch (e) { toast('打开设置失败: ' + e.message, false); }
+}
+function closeSettings() { $('settings').hidden = true; }
+function wlAll(v) { document.querySelectorAll('#wlList input').forEach(el => el.checked = v); }
+async function saveSettings() {
+  const body = {
+    whitelist: [...document.querySelectorAll('#wlList input:checked')].map(el => el.value),
+    familysql_enabled: $('cfgFsEnabled').checked,
+    familysql_url: $('cfgFsUrl').value.trim(),
+    inbox_batch_size: parseInt($('cfgBatch').value, 10) || 20,
+    inbox_flush_interval: parseInt($('cfgFlushIv').value, 10) || 0,
+    inbox_queue_max: parseInt($('cfgQueueMax').value, 10) || 5000,
+  };
+  const tk = $('cfgFsToken').value;
+  if (tk === ' ') body.familysql_token = ' ';       // 显式清除
+  else if (tk.trim()) body.familysql_token = tk.trim(); // 留空 = 不修改
+  try {
+    const r = await api('/api/config', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (r.ok) { toast('已保存（白名单采集器下一轮生效）'); closeSettings(); load(); }
+  } catch (e) { toast('保存失败: ' + e.message, false); }
+}
+async function testFamilysql() {
+  try {
+    const r = await api('/api/test-familysql', { method: 'POST' });
+    $('testResult').textContent = (r.ok ? '✅ ' : '❌ ') + r.detail;
+  } catch (e) { $('testResult').textContent = '❌ ' + e.message; }
+}
+async function flushNow() {
+  try {
+    const r = await api('/api/flush-now', { method: 'POST' });
+    if (r.error) toast('投递失败，已落盘队列: ' + r.error, false);
+    else toast(((r.flushed || 0) + (r.retried || 0)) ? `已投递 ${(r.flushed || 0) + (r.retried || 0)} 条（含重投 ${r.retried || 0}）` : '缓冲为空');
+    load();
+  } catch (e) { toast('请求失败: ' + e.message, false); }
+}
 // ---------- 启动 ----------
 (async function boot() {
   $('soundBtn').textContent = soundOn ? '🔔 提示音开' : '🔕 提示音关';
@@ -279,6 +428,8 @@ async function exportData(fmt) {
   load();
   setInterval(() => { if (!document.hidden) load(); }, POLL_MS);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) load(); });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') closeSettings(); });
+  $('settings').addEventListener('click', e => { if (e.target === $('settings')) closeSettings(); });
 })();
 </script>
 </body>

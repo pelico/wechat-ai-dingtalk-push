@@ -73,10 +73,78 @@ def _persist() -> None:
 
 _load()
 
+# ---------------------------------------------------------------------------
+# familysql 资料池投递（与 master 插件同构）：配置热重载 + 缓冲批量 + 落盘重试
+# ---------------------------------------------------------------------------
+import familysql as fs  # noqa: E402
+
+_delivery_dirty = False
+
+
+def _on_delivery_status(key: str, status: str, detail: str) -> None:
+    """pusher 线程回调：按 key 更新消息投递状态（内存即时生效，落盘由节流线程负责）。"""
+    global _delivery_dirty
+    with _lock:
+        for m in reversed(_messages):
+            if _key(m) == key:
+                m["delivery"] = {"familysql": status, "detail": detail[:200]}
+                break
+    _delivery_dirty = True
+
+
+def _persist_delivery_loop() -> None:
+    global _delivery_dirty
+    while True:
+        if _delivery_dirty:
+            _delivery_dirty = False
+            try:
+                with _lock:
+                    _persist()
+            except Exception:
+                _delivery_dirty = True
+        time.sleep(3)
+
+
+fs_pusher = fs.FamilysqlPusher(DATA_DIR, _on_delivery_status)
+threading.Thread(target=_persist_delivery_loop, daemon=True, name="delivery-persist").start()
+
+
+def config_public() -> dict[str, Any]:
+    """配置快照（token 打码）：面板展示与采集器读取白名单共用。"""
+    cfg = fs.load_config(DATA_DIR)
+    out = dict(cfg)
+    out["familysql_token"] = ""
+    out["token_set"] = bool(cfg["familysql_token"])
+    return out
+
+
+def _init_delivery(m: dict[str, Any], key: str) -> None:
+    """入库即决定投递路径：已配置 → 入缓冲（pending）；否则仅记录（off）。"""
+    if fs_pusher.configured():
+        item = fs.build_inbox_item(m)
+        if item is None:
+            m["delivery"] = {"familysql": "skipped", "detail": "缺少 user 字段"}
+            return
+        m["delivery"] = {"familysql": "pending", "detail": ""}
+        fs_pusher.enqueue(key, item)
+    else:
+        m["delivery"] = {"familysql": "off", "detail": "familysql 未配置或未启用"}
+
 
 class PushBody(BaseModel):
     messages: list[dict[str, Any]]
     source: str = ""
+
+
+class ConfigBody(BaseModel):
+    """部分更新：只改显式传入的字段；token 传空字符串 = 清除。"""
+    whitelist: list[str] | None = None
+    familysql_url: str | None = None
+    familysql_token: str | None = None
+    familysql_enabled: bool | None = None
+    inbox_batch_size: int | None = None
+    inbox_flush_interval: int | None = None
+    inbox_queue_max: int | None = None
 
 
 def _check_auth(authorization: str | None) -> None:
@@ -110,6 +178,7 @@ def ingest_messages(messages: list[dict[str, Any]], source: str = "") -> dict[st
             _seen.add(k)
             m.setdefault("received_at", int(time.time()))
             _messages.append(m)
+            _init_delivery(m, k)
             added += 1
         if added:
             _persist()
@@ -165,6 +234,8 @@ def stats(authorization: str | None = Header(default=None)) -> dict[str, Any]:
         chats = Counter(str(m.get("user_name") or m.get("user") or "?") for m in items)
         types = Counter(str(m.get("type") or "?") for m in items)
         last = _last_ingest_at
+        pending = sum(1 for m in items
+                      if (m.get("delivery") or {}).get("familysql") in ("pending", "queued"))
     return {
         "total": len(items),
         "chats": len(chats),
@@ -173,7 +244,84 @@ def stats(authorization: str | None = Header(default=None)) -> dict[str, Any]:
         "last_ingest_at": last,
         "server_now": int(time.time()),
         "max_messages": MAX_MESSAGES,
+        # familysql 投递链路（对齐 master /api/status 的语义）
+        "fs_configured": fs_pusher.configured(),
+        "buffer_size": fs_pusher.buffer_size(),
+        "queue_watermark": fs_pusher.queue_rows(),
+        "queue_dropped": fs_pusher.stats["dropped"],
+        "fs_delivered": fs_pusher.stats["delivered"],
+        "fs_failed": fs_pusher.stats["failed"],
+        "fs_received": fs_pusher.stats["received"],
+        "fs_last_error": fs_pusher.last_error[:200],
+        "pending": pending,
     }
+
+
+@app.get("/api/chats")
+def chats(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    """会话列表（面板白名单编辑用）：按最近消息倒序，附白名单状态。"""
+    _check_auth(authorization)
+    cfg = fs.load_config(DATA_DIR)
+    wl = set(cfg["whitelist"])
+    with _lock:
+        agg: dict[str, dict[str, Any]] = {}
+        for m in _messages:
+            u = str(m.get("user", "") or "")
+            if not u:
+                continue
+            c = agg.setdefault(u, {"chat_id": u, "name": str(m.get("user_name") or u),
+                                   "count": 0, "last_time": 0})
+            c["count"] += 1
+            ct = m.get("create_time") or 0
+            if ct > c["last_time"]:
+                c["last_time"] = ct
+    for u in cfg["whitelist"]:
+        if u not in agg:
+            agg[u] = {"chat_id": u, "name": u, "count": 0, "last_time": 0}
+    items = sorted(agg.values(), key=lambda x: x["last_time"], reverse=True)
+    for c in items:
+        c["whitelisted"] = (not wl) or (c["chat_id"] in wl)
+    return {"chats": items, "whitelist": cfg["whitelist"], "filter_all": not wl}
+
+
+@app.get("/api/config")
+def get_config(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    _check_auth(authorization)
+    return config_public()
+
+
+@app.post("/api/config")
+def set_config(body: ConfigBody, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    _check_auth(authorization)
+    current = fs.load_config(DATA_DIR)
+    patch = {k: v for k, v in body.model_dump().items() if v is not None}
+    if patch.get("familysql_token") == "":
+        # GET /api/config 返回打码空串，前端原样回传 "" 表示「不修改」。
+        # 真要清除 token：传单个空格（save_config 会 strip 成空字符串）。
+        patch["familysql_token"] = current["familysql_token"]
+    try:
+        merged = fs.save_config(DATA_DIR, {**current, **patch})
+    except fs.ConfigError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    out = dict(merged)
+    out["familysql_token"] = ""
+    out["token_set"] = bool(merged["familysql_token"])
+    return {"ok": True, "config": out}
+
+
+@app.post("/api/test-familysql")
+def test_familysql(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    _check_auth(authorization)
+    return fs_pusher.test_connection()
+
+
+@app.post("/api/flush-now")
+def flush_now(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    _check_auth(authorization)
+    result = fs_pusher.flush_now_sync()
+    with _lock:
+        _persist()
+    return result
 
 
 @app.delete("/api/messages")

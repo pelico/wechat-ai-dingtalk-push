@@ -169,10 +169,11 @@ def build_db():
 # 昵称映射（内存缓存，按 NICK_REFRESH_EVERY 轮刷新，避免每轮重查 contact 库）
 # ---------------------------------------------------------------------------
 _nick_map: dict[str, str] = {}
+_self_wxid: str = ""
 
 
 def refresh_nick_map(db, sessions: list[dict[str, Any]]) -> None:
-    global _nick_map
+    global _nick_map, _self_wxid
     nick: dict[str, str] = {}
     for s in sessions:
         u = s.get("user") or s.get("username") or s.get("wxid") or ""
@@ -187,20 +188,24 @@ def refresh_nick_map(db, sessions: list[dict[str, Any]]) -> None:
         self_info = db.get_self_info()
         my_id = self_info.get("username") or self_info.get("wxid", "")
         if my_id:
+            _self_wxid = str(my_id)
             nick[my_id] = self_info.get("nick_name") or self_info.get("nickname") or my_id
     except Exception:
         pass
     _nick_map = nick
 
 
-def collect_once(db, state: dict[str, Any], *, full_sweep: bool) -> list[dict[str, Any]]:
+def collect_once(db, state: dict[str, Any], *, full_sweep: bool,
+                 whitelist: list[str] | None = None) -> list[dict[str, Any]]:
     """只读拉取各会话新消息（按 sort_seq 水位）。
 
-    预筛：session.db 的 last_timestamp 没变的会话直接跳过消息查询，
-    500 个会话不再每轮全查。全量扫描每 FULL_SWEEP_EVERY 轮兜底一次，
-    防止极端情况下 session 表字段异常导致漏读。last_time 为空的会话
-    永不跳过（宁可多查不可漏读）。
+    whitelist：面板配置热重载的会话白名单（空列表 = 全部）；None 时退回
+    COLLECT_CHATS 环境变量。预筛：session.db 的 last_timestamp 没变的会话
+    直接跳过消息查询，500 个会话不再每轮全查。全量扫描每 FULL_SWEEP_EVERY
+    轮兜底一次，防止极端情况下 session 表字段异常导致漏读。last_time 为空
+    的会话永不跳过（宁可多查不可漏读）。
     """
+    wl = ALLOW_CHATS if whitelist is None else set(whitelist)
     out: list[dict[str, Any]] = []
     seq_map: dict[str, int] = state.setdefault("seq", {})
     sess_time: dict[str, Any] = state.setdefault("session_last_time", {})
@@ -210,7 +215,7 @@ def collect_once(db, state: dict[str, Any], *, full_sweep: bool) -> list[dict[st
         user = s.get("user") or s.get("username") or s.get("wxid") or ""
         if not user:
             continue
-        if ALLOW_CHATS and user not in ALLOW_CHATS:
+        if wl and user not in wl:
             continue
         last_time = s.get("last_time") or 0
         if not full_sweep and last_time and sess_time.get(user) == last_time:
@@ -225,6 +230,7 @@ def collect_once(db, state: dict[str, Any], *, full_sweep: bool) -> list[dict[st
             m = dict(m)
             m["user"] = user
             m["user_name"] = _nick_map.get(user, user)
+            m["is_self"] = 1 if (_self_wxid and m.get("sender_username") == _self_wxid) else 0
             sid = str(m.get("sender_username", ""))
             if sid in _nick_map:
                 m["sender_name"] = _nick_map[sid]
@@ -255,11 +261,14 @@ def push(messages: list[dict[str, Any]]) -> bool:
 
 def run_loop(db, state: dict[str, Any], deliver, *,
              dry_run: bool = False, once: bool = False,
-             force_full: bool = False) -> None:
+             force_full: bool = False, config_fn=None) -> None:
     """采集主循环（可复用：HTTP 推送模式与一体化直存模式共用）。
 
     deliver(msgs) -> bool：交付函数。HTTP 模式传 push()，一体化模式传
     桥的 ingest_messages 包装；返回 False 视为失败，水位回滚下轮重推。
+
+    config_fn() -> dict|None：每轮向桥拉取运行配置（面板 /api/config 可改
+    会话白名单，保存即热重载）；拉取失败沿用 COLLECT_CHATS 环境变量。
 
     失败策略（不静默）：
     - 普通异常：每轮打印完整错误，固定间隔重试；
@@ -275,10 +284,17 @@ def run_loop(db, state: dict[str, Any], deliver, *,
         delay = POLL_INTERVAL
         try:
             full_sweep = force_full or (poll % FULL_SWEEP_EVERY == 0)
+            wl = None
+            if config_fn is not None:
+                try:
+                    cfg = config_fn() or {}
+                    wl = cfg.get("whitelist")
+                except Exception:
+                    wl = None  # 配置拉取失败 → 沿用环境变量白名单，不打断采集
             # 快照：collect_once 会就地推进水位，推送失败 / dry-run 时整体回滚，
             # 保证「不丢消息」语义——成功才提交，失败下轮重推
             before = copy.deepcopy(state)
-            msgs = collect_once(db, state, full_sweep=full_sweep)
+            msgs = collect_once(db, state, full_sweep=full_sweep, whitelist=wl)
             consec_key_fail = 0
             if msgs:
                 print(f"[info] 拉取 {len(msgs)} 条新消息")
@@ -322,6 +338,19 @@ def run_loop(db, state: dict[str, Any], deliver, *,
         time.sleep(delay)
 
 
+def _config_fetcher():
+    """HTTP 模式：每轮向桥拉运行配置（白名单热重载）；失败返回 None 沿用环境变量。"""
+    if requests is None:
+        return None
+    try:
+        headers = {"Authorization": f"Bearer {BRIDGE_TOKEN}"} if BRIDGE_TOKEN else {}
+        r = requests.get(f"{BRIDGE_URL}/api/config", headers=headers, timeout=5)
+        r.raise_for_status()
+        return r.json()
+    except Exception:
+        return None
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="微信只读采集器（仅 DB 读取）")
     ap.add_argument("--once", action="store_true", help="只拉取一次后退出")
@@ -336,12 +365,12 @@ def main() -> None:
     print(f"[info] 状态文件: {STATE_PATH}")
     print(f"[info] 桥服务: {BRIDGE_URL}" + ("（Bearer 鉴权已启用）" if BRIDGE_TOKEN else "（未设 BRIDGE_TOKEN，请确保仅回环访问）"))
     if ALLOW_CHATS:
-        print(f"[info] 会话白名单: {len(ALLOW_CHATS)} 个")
+        print(f"[info] 会话白名单: {len(ALLOW_CHATS)} 个（面板 /api/config 保存即热重载）")
     print("[info] 只读模式：仅调用 wechatauto.db 读库 API")
 
     db = build_db()
     assert_readonly_modules()
-    run_loop(db, state, deliver=push,
+    run_loop(db, state, deliver=push, config_fn=_config_fetcher,
              dry_run=args.dry_run, once=args.once, force_full=args.force_full)
 
 

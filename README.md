@@ -152,6 +152,33 @@ python -m venv .venv-bridge
 500 个会话不再每轮全查；`FULL_SWEEP_EVERY` 轮兜底一次全量扫描，防极端漏读。
 `state.json` 兼容旧格式（新增 `session_last_time` 字段自动迁移）。
 
+## familysql 资料池投递（与 master 管理台同构）
+
+面板 **⚙ 设置** 里可配置，保存即热重载（配置持久化到 `bridge/data/config.json`）：
+
+- **会话白名单**：从会话列表勾选；不勾 = 收全部。采集器每轮从 `/api/config`
+  拉取，保存后下一轮生效（`COLLECT_CHATS` 环境变量仅作初始默认值）。
+- **familysql 推送**：服务地址 + Token（APP_TOKEN）+ 批量大小 + 最长等待 +
+  磁盘队列上限。未启用/未配置时消息仅入面板缓存（消息卡显示"不投递"）。
+
+投递链路（契约对齐 master 插件）：
+
+```
+消息入库 → 入缓冲（pending）→ 攒够批量 / 超过最长等待 / 手动立即投递
+  → POST {familysql_url}/api/inbox（JSON 数组，Bearer token）
+      ├─ 成功 → 消息卡标「已投递」
+      └─ 失败 → 追加磁盘队列 familysql_queue.jsonl（一行一条，超出上限丢最旧）
+                → 服务恢复后自动重投，成功后状态回写并清空对应行
+```
+
+- **连接测试**：`GET {familysql_url}/api/metadata`（200=ok 并显示人物数，401=token 不对）
+- **立即投递**：面板按钮或 `POST /api/flush-now`（先重试磁盘队列，再冲缓冲）
+- **消息卡角标**：已投递 / 待投递 / 落盘队列 / 跳过 / 不投递
+- **inbox 记录**：`source=wechat-win`，`source_id=local-{shard}-{local_id}`
+  （缺省按内容合成 hash），familysql 按 source_id 幂等去重，重复投递安全
+- 语音只留时长占位 `[语音 ~Ns]`；系统消息加 `[系统]` 前缀；图片/视频/表情
+  只投类型占位（与 master 一致，不投二进制）
+
 ## 自检清单
 
 - [ ] 微信已登录（数据目录存在 `xwechat_files/<账号>/db_storage/`）
