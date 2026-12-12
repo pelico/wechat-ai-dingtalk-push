@@ -87,6 +87,7 @@ Web 面板没有这个约束——所以同机就合并为一个进程（模式 
 python run_all.py            # 前台运行，Ctrl+C 停止
 pythonw run_all.py           # Windows 无窗口后台运行
 python run_all.py --once --dry-run
+python run_all.py --web-only --demo   # 无微信环境只起面板（虚构演示数据，预览 UI 用）
 ```
 
 单进程 = uvicorn Web 线程（`127.0.0.1:8765`）+ 只读采集主循环，

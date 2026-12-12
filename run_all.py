@@ -12,6 +12,7 @@
     python run_all.py                 # 前台运行（Ctrl+C 停止）
     pythonw run_all.py                # Windows 无窗口后台运行
     python run_all.py --once --dry-run
+    python run_all.py --web-only --demo   # 无微信环境只起面板（沙盒/演示数据预览）
 
 环境变量与分离模式共用（BRIDGE_TOKEN / POLL_INTERVAL / COLLECT_CHATS 等，
 见 README）。桥监听地址固定 127.0.0.1:8765（BRIDGE_HOST / BRIDGE_PORT 可覆盖）。
@@ -36,12 +37,80 @@ BRIDGE_HOST = os.getenv("BRIDGE_HOST", "127.0.0.1")
 BRIDGE_PORT = int(os.getenv("BRIDGE_PORT", "8765"))
 
 
+def _demo_messages() -> list[dict]:
+    """演示数据：字段结构与采集器推送的字典完全一致，人名/内容全部虚构。
+
+    仅 --web-only --demo 时注入，用于无微信环境预览面板 UI
+    （搜索 / 类型筛选 / 按天分组 / 会话侧栏 / 新消息高亮 / 导出）。
+    会话名与消息内容都带「演示」字样，避免与真实数据混淆。
+    """
+    chats = [
+        ("wxid_demo_alice", "演示·小爱", ["演示·小爱", "演示·阿伟"],
+         ["今晚一起吃饭吗？", "收到，明天见", "这个功能确实好用", "面板比我想象的清晰"]),
+        ("1234567890_demo@chatroom", "演示·家人群", ["演示·老爸", "演示·老妈", "演示·小爱"],
+         ["周末回家吃饭", "降温了记得加衣服", "这周排班表在群里", "红包已发，手慢无"]),
+        ("wxid_demo_bob", "演示·阿伟", ["演示·阿伟", "演示·我"],
+         ["那个方案我看完了，第三节要改", "演示数据仅用于预览，非真实消息", "服务器日志我贴你邮箱了"]),
+        ("gh_demo_official", "演示·公众号", ["演示·公众号"],
+         ["【演示】微信 4.x 本地库只读方案发布", "【演示】每周精选：数据安全三则"]),
+    ]
+    now = int(time.time())
+    out: list[dict] = []
+    for ci, (user, uname, senders, texts) in enumerate(chats):
+        shard = str(ci)
+        for i in range(8):
+            ct = now - (64 - i) * 1800 - ci * 600   # 近两天内，按时间升序铺开
+            r = (ci * 8 + i) % 12
+            if r == 3:
+                mtype, content = "图片", "[图片] IMG_20261212_101533.jpg"
+            elif r == 5:
+                mtype, content = "语音", "[语音] 5″"
+            elif r == 7:
+                mtype, content = "视频", "[视频] 00:42"
+            elif r == 9:
+                mtype, content = "文件", "[文件] 演示报告-v2.pdf (2.4MB)"
+            elif r == 11:
+                mtype, content = "表情", "[表情] 加油鸭"
+            else:
+                mtype, content = "文本", texts[i % len(texts)]
+            out.append({
+                "local_id": i + 1,
+                "type": mtype,
+                "sender_username": senders[i % len(senders)],
+                "sender_name": senders[i % len(senders)],
+                "create_time": ct,
+                "content": content,
+                "sort_seq": ct * 1000 + i,   # 真实 sort_seq 是毫秒级时间戳量级
+                "shard": shard,
+                "user": user,
+                "user_name": uname,
+            })
+    return out
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="微信只读桥 · 一体化模式（采集 + Web 单进程）")
     ap.add_argument("--once", action="store_true", help="只拉取一次后退出（Web 服务随之结束）")
     ap.add_argument("--dry-run", action="store_true", help="只打印到 stdout，不入库、不推进水位")
     ap.add_argument("--force-full", action="store_true", help="本轮忽略增量预筛，全量扫描所有会话")
+    ap.add_argument("--web-only", action="store_true",
+                    help="只起 Web 面板，不起采集器（无微信环境预览 / 排障）")
+    ap.add_argument("--demo", action="store_true",
+                    help="配合 --web-only：注入虚构演示数据（带「演示」标记）预览 UI")
     args = ap.parse_args()
+
+    if args.web_only:
+        # web-only 不加载 wechatauto（无需审计钩子），采集相关逻辑全部跳过
+        import uvicorn
+        sys.path.insert(0, str(ROOT / "bridge"))
+        import app as bridge_app  # noqa: E402  导入即完成 messages.json 加载
+        if args.demo:
+            r = bridge_app.ingest_messages(_demo_messages(), source="demo-seed")
+            print(f"[demo] 已注入 {r['added']} 条演示消息（全部为虚构数据）")
+        print(f"[ok] 桥面板: http://{BRIDGE_HOST}:{BRIDGE_PORT}（web-only，未起采集器）")
+        uvicorn.run(bridge_app.app, host=BRIDGE_HOST, port=BRIDGE_PORT,
+                    log_level="warning", access_log=False)
+        return
 
     # 红线 2 必须最先安装：后续任何 import（含 wechatauto.*）都受其约束
     hc.install_import_guard()
