@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>微信只读桥 · 消息面板</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; background: #f5f6f8; color: #1f2329; height: 100vh; display: flex; flex-direction: column; }
+  header { background: #fff; border-bottom: 1px solid #e4e6eb; padding: 12px 24px; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  header h1 { font-size: 17px; font-weight: 600; }
+  .badge { font-size: 12px; padding: 3px 10px; border-radius: 12px; background: #e8f3ff; color: #1559b3; }
+  .badge.off { background: #f2f3f5; color: #86909c; }
+  .badge.warn { background: #fff3e8; color: #d25f00; }
+  .spacer { flex: 1; }
+  .stat { font-size: 13px; color: #86909c; }
+  button { font-size: 13px; padding: 6px 14px; border: 1px solid #e4e6eb; background: #fff; border-radius: 6px; cursor: pointer; }
+  button:hover { background: #f2f3f5; }
+  button.on { border-color: #1559b3; color: #1559b3; background: #e8f3ff; }
+  .toolbar { background: #fff; border-bottom: 1px solid #e4e6eb; padding: 8px 24px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .toolbar input[type=search] { font-size: 13px; padding: 6px 10px; border: 1px solid #e4e6eb; border-radius: 6px; width: 220px; outline: none; }
+  .toolbar input[type=search]:focus { border-color: #1559b3; }
+  .chip { font-size: 12px; padding: 4px 10px; border-radius: 12px; border: 1px solid #e4e6eb; background: #fff; cursor: pointer; color: #4e5969; }
+  .chip.active { background: #e8f3ff; border-color: #1559b3; color: #1559b3; }
+  main { flex: 1; display: flex; min-height: 0; }
+  aside { width: 240px; background: #fff; border-right: 1px solid #e4e6eb; overflow-y: auto; padding: 12px 0; }
+  aside .title { font-size: 12px; color: #86909c; padding: 8px 16px; text-transform: uppercase; letter-spacing: .5px; }
+  .chat-item { padding: 10px 16px; cursor: pointer; font-size: 14px; display: flex; justify-content: space-between; gap: 8px; }
+  .chat-item:hover { background: #f7f8fa; }
+  .chat-item.active { background: #e8f3ff; color: #1559b3; }
+  .chat-item .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .chat-item .count { font-size: 12px; color: #86909c; flex: none; }
+  #feed { flex: 1; overflow-y: auto; padding: 20px 28px; }
+  .day { text-align: center; margin: 18px 0 10px; }
+  .day span { font-size: 12px; color: #86909c; background: #eef0f3; border-radius: 12px; padding: 3px 14px; }
+  .msg { background: #fff; border: 1px solid #e4e6eb; border-radius: 10px; padding: 12px 16px; margin-bottom: 10px; }
+  .msg.new { border-color: #1559b3; animation: flash 1.2s ease-out; }
+  @keyframes flash { 0% { background: #e8f3ff; } 100% { background: #fff; } }
+  .msg .meta { font-size: 12px; color: #86909c; margin-bottom: 6px; display: flex; gap: 12px; flex-wrap: wrap; }
+  .msg .sender { color: #1559b3; font-weight: 500; }
+  .msg .type { background: #f2f3f5; border-radius: 4px; padding: 1px 7px; }
+  .msg .content { font-size: 14px; line-height: 1.6; white-space: pre-wrap; word-break: break-word; }
+  .empty { text-align: center; color: #86909c; padding: 80px 20px; font-size: 14px; line-height: 2; }
+  .empty code { background: #fff; border: 1px solid #e4e6eb; padding: 2px 6px; border-radius: 4px; font-size: 12px; }
+  .loadmore { text-align: center; margin: 12px 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>微信只读桥</h1>
+  <span class="badge" id="status">连接中…</span>
+  <span class="badge warn" id="hb" hidden></span>
+  <span class="spacer"></span>
+  <span class="stat" id="stat">消息 0 · 会话 0</span>
+  <button id="soundBtn" onclick="toggleSound()">🔔 提示音关</button>
+  <button onclick="exportData('json')">导出 JSON</button>
+  <button onclick="exportData('csv')">导出 CSV</button>
+  <button onclick="clearAll()">清空</button>
+</header>
+<div class="toolbar">
+  <input type="search" id="q" placeholder="搜索内容 / 发送者…" oninput="onSearch()">
+  <span class="stat" style="margin-right:4px">类型：</span>
+  <span id="typeChips" style="display:flex;gap:8px;flex-wrap:wrap"></span>
+  <span class="spacer"></span>
+  <span class="stat" id="filterInfo"></span>
+</div>
+<main>
+  <aside>
+    <div class="title">会话</div>
+    <div class="chat-item active" data-chat="" onclick="setChat('')"><span class="name">全部</span><span class="count" id="all-count">0</span></div>
+    <div id="chats"></div>
+  </aside>
+  <div id="feed" onclick="ackNew()"></div>
+</main>
+<script>
+'use strict';
+// ---------- 状态 ----------
+const POLL_MS = 5000, PAGE = 500;
+let token = localStorage.getItem('bridge_token') || '';
+let chat = '';            // 精确 username（'' = 全部）
+let q = '', qTimer = null;
+let type = '';
+let offset = 0;
+let msgs = [];            // 当前过滤窗口（升序）
+let chatsMap = {};        // user -> {name, count}
+let typeCounts = {};
+let maxRecv = 0;          // 见过的最大 received_at（增量判定）
+let ackedRecv = 0;        // 用户已确认查看的位置（点击消息区/切会话后推进）
+let newCount = 0;         // 未确认的新消息数
+let soundOn = localStorage.getItem('bridge_sound') === '1';
+
+const $ = id => document.getElementById(id);
+function authHeaders(extra) {
+  const h = Object.assign({}, extra || {});
+  if (token) h['Authorization'] = 'Bearer ' + token;
+  return h;
+}
+async function api(path, opts) {
+  const r = await fetch(path, Object.assign({ headers: authHeaders() }, opts || {}));
+  if (r.status === 401) {
+    token = '';
+    localStorage.removeItem('bridge_token');
+    askToken();
+    throw new Error('unauthorized');
+  }
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  return r.json();
+}
+function askToken() {
+  const t = prompt('桥服务已启用鉴权，请输入 BRIDGE_TOKEN：');
+  if (t) { token = t.trim(); localStorage.setItem('bridge_token', token); }
+}
+
+// ---------- 拉取与渲染 ----------
+async function load() {
+  try {
+    const [d, s] = await Promise.all([
+      api(`/api/messages?limit=${PAGE}&offset=${offset}` +
+          `&chat=${encodeURIComponent(chat)}&type=${encodeURIComponent(type)}` +
+          (q ? `&q=${encodeURIComponent(q)}` : '')),
+      api('/api/stats'),
+    ]);
+    const prevMax = maxRecv;
+    msgs = d.messages || [];
+    maxRecv = msgs.reduce((a, m) => Math.max(a, m.received_at || 0), prevMax);
+    // 新消息：本轮结果里 received_at 超过上一轮最大值的（首屏不闪烁，不提示音）
+    const fresh = prevMax ? msgs.filter(m => (m.received_at || 0) > prevMax).length : 0;
+    if (fresh) {
+      newCount += fresh;
+      if (soundOn) beep();
+    }
+    document.title = newCount > 0 ? `(${newCount}) 微信只读桥` : '微信只读桥 · 消息面板';
+    typeCounts = s.type_counts || {};
+    renderChats(d.total);
+    renderChips();
+    renderStats(s, d.total);
+    render();
+    $('status').textContent = '已连接';
+    $('status').className = 'badge';
+  } catch (e) {
+    if (e.message !== 'unauthorized') {
+      $('status').textContent = '连接失败';
+      $('status').className = 'badge off';
+    }
+  }
+}
+function esc(s) { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function fmtTime(ts) { return ts ? new Date(ts * 1000).toLocaleString('zh-CN', {hour12:false}) : ''; }
+function fmtDay(ts) { return ts ? new Date(ts * 1000).toLocaleDateString('zh-CN', {month:'long', day:'numeric', weekday:'short'}) : ''; }
+
+function renderChats(total) {
+  chatsMap = {};
+  for (const m of msgs) {
+    const u = m.user || '(未知)';
+    if (!chatsMap[u]) chatsMap[u] = { name: m.user_name || u, count: 0 };
+    chatsMap[u].count++;
+  }
+  const box = $('chats');
+  box.innerHTML = '';
+  const entries = Object.entries(chatsMap).sort((a, b) => b[1].count - a[1].count);
+  for (const [u, c] of entries) {
+    const el = document.createElement('div');
+    el.className = 'chat-item' + (u === chat ? ' active' : '');
+    el.innerHTML = `<span class="name">${esc(c.name)}</span><span class="count">${c.count}</span>`;
+    el.onclick = () => setChat(u);
+    box.appendChild(el);
+  }
+  $('all-count').textContent = total;
+}
+function renderChips() {
+  const box = $('typeChips');
+  const items = [['', '全部']].concat(Object.entries(typeCounts));
+  if (box.dataset.sig === JSON.stringify(items)) return; // 无变化不重绘（避免打断点选）
+  box.dataset.sig = JSON.stringify(items);
+  box.innerHTML = '';
+  for (const [t, label] of items) {
+    const el = document.createElement('span');
+    el.className = 'chip' + (t === type ? ' active' : '');
+    el.textContent = t === '' ? '全部' : `${t}`;
+    el.onclick = () => { type = t; offset = 0; box.dataset.sig = ''; load(); };
+    box.appendChild(el);
+  }
+}
+function renderStats(s, windowTotal) {
+  $('stat').textContent = `消息 ${s.total} · 会话 ${s.chats} · 保留上限 ${s.max_messages}`;
+  $('filterInfo').textContent = `当前窗口 ${windowTotal} 条${offset ? `（往前翻 ${offset} 条）` : ''}`;
+  const hb = $('hb');
+  if (!s.last_ingest_at) { hb.hidden = false; hb.textContent = '采集器暂无推送记录'; return; }
+  const age = s.server_now - s.last_ingest_at;
+  if (age > 120) { hb.hidden = false; hb.textContent = `采集器心跳 ${Math.floor(age / 60)} 分钟前`; }
+  else { hb.hidden = false; hb.className = 'badge'; hb.textContent = `采集器心跳 ${age}s 前`; }
+}
+function render() {
+  const feed = $('feed');
+  if (!msgs.length) {
+    feed.innerHTML = `<div class="empty">暂无消息<br>等待宿主机采集器推送，或运行 <code>python host_collector.py --once</code><br>也可调整搜索 / 类型 / 会话筛选条件</div>`;
+    return;
+  }
+  const asc = msgs.slice().reverse(); // API 返回旧→新
+  let html = `<div class="loadmore"><button onclick="loadOlder()">加载更早</button></div>`;
+  let day = '';
+  for (const m of asc) {
+    const d = fmtDay(m.create_time || m.received_at);
+    if (d !== day) { day = d; html += `<div class="day"><span>${esc(d)}</span></div>`; }
+    const isNew = (m.received_at || 0) > ackedRecv;
+    html += `<div class="msg${isNew ? ' new' : ''}">
+      <div class="meta"><span class="sender">${esc(m.sender_name || m.sender_username || m.sender_id || '?')}</span><span class="type">${esc(m.type || 'text')}</span><span>${esc(fmtTime(m.create_time))}</span><span>${esc(m.user_name || m.user || '')}</span></div>
+      <div class="content">${esc(m.content || '')}</div>
+    </div>`;
+  }
+  feed.innerHTML = html;
+  feed.scrollTop = feed.scrollHeight;
+}
+function setChat(u) { chat = u; offset = 0; ackNew(); load(); }
+function onSearch() {
+  clearTimeout(qTimer);
+  qTimer = setTimeout(() => { q = $('q').value.trim(); offset = 0; load(); }, 300);
+}
+async function loadOlder() { offset += PAGE; await load(); }
+function ackNew() {
+  ackedRecv = maxRecv;
+  newCount = 0;
+  document.title = '微信只读桥 · 消息面板';
+  document.querySelectorAll('.msg.new').forEach(el => el.classList.remove('new'));
+}
+function toggleSound() {
+  soundOn = !soundOn;
+  localStorage.setItem('bridge_sound', soundOn ? '1' : '0');
+  $('soundBtn').textContent = soundOn ? '🔔 提示音开' : '🔕 提示音关';
+  $('soundBtn').className = soundOn ? 'on' : '';
+  if (soundOn) beep();
+}
+function beep() {
+  try {
+    const ctx = beep.ctx || (beep.ctx = new (window.AudioContext || window.webkitAudioContext)());
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.connect(g); g.connect(ctx.destination);
+    o.frequency.value = 880; g.gain.value = 0.06;
+    o.start(); o.stop(ctx.currentTime + 0.12);
+  } catch (e) {}
+}
+async function clearAll() {
+  if (!confirm('确定清空所有消息？（不影响微信本地数据，仅清空桥的展示缓存）')) return;
+  await api('/api/messages', { method: 'DELETE' });
+  maxRecv = 0; ackedRecv = 0; newCount = 0; offset = 0;
+  load();
+}
+async function exportData(fmt) {
+  // 导出当前筛选条件下能取到的全部消息（上限 = 服务端保留上限）
+  const d = await api(`/api/messages?limit=2000&chat=${encodeURIComponent(chat)}` +
+                      `&type=${encodeURIComponent(type)}` + (q ? `&q=${encodeURIComponent(q)}` : ''));
+  const list = (d.messages || []).slice().reverse();
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+  let blob, fname;
+  if (fmt === 'csv') {
+    const rows = [['时间', '会话', '发送者', '类型', '内容']];
+    for (const m of list) rows.push([fmtTime(m.create_time), m.user_name || m.user || '', m.sender_name || m.sender_username || '', m.type || '', String(m.content || '')]);
+    const csv = '\uFEFF' + rows.map(r => r.map(c => '"' + c.replace(/"/g, '""') + '"').join(',')).join('\r\n');
+    blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    fname = `bridge-export-${stamp}.csv`;
+  } else {
+    blob = new Blob([JSON.stringify(list, null, 2)], { type: 'application/json' });
+    fname = `bridge-export-${stamp}.json`;
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = fname;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+// ---------- 启动 ----------
+(async function boot() {
+  $('soundBtn').textContent = soundOn ? '🔔 提示音开' : '🔕 提示音关';
+  $('soundBtn').className = soundOn ? 'on' : '';
+  try {
+    const h = await (await fetch('/api/health')).json();
+    if (h.auth_required && !token) askToken();
+  } catch (e) {}
+  load();
+  setInterval(() => { if (!document.hidden) load(); }, POLL_MS);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) load(); });
+})();
+</script>
+</body>
+</html>

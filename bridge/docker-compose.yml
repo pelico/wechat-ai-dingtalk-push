@@ -1,0 +1,18 @@
+# 桥服务容器化部署。
+# 重要：wechatauto-replica 需要读取宿主机微信进程内存，Linux 容器内无法做到。
+# 因此采集器在宿主机运行（collector/host_collector.py），只把消息通过 HTTP 推送进本容器。
+services:
+  bridge:
+    build: .
+    image: wechat-readonly-bridge:latest
+    container_name: wechat-bridge
+    # 端口仅绑定宿主机回环，不暴露局域网/公网
+    ports:
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - ./data:/app/data
+    environment:
+      BRIDGE_DATA_DIR: /app/data
+      BRIDGE_TOKEN: ${BRIDGE_TOKEN:-}
+      BRIDGE_MAX_MESSAGES: 2000
+    restart: unless-stopped
