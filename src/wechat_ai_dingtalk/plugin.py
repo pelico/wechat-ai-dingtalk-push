@@ -89,6 +89,8 @@ class DingTalkPushPlugin(Plugin):
         self._buf: list = []
         self._flushing = False
         self._flush_task = None
+        # 磁盘队列读写锁：_save_to_queue（flush 失败路径）与 _retry_queue（补投线程）可能并发
+        self._queue_lock = threading.Lock()
         # 启动时尝试清一次历史磁盘队列（familysql 重启后能补投）
         threading.Thread(target=self._retry_queue, daemon=True).start()
         # 启动管理台（独立 daemon 线程，端口改配置需重启容器）
@@ -300,32 +302,33 @@ class DingTalkPushPlugin(Plugin):
         """投递失败：追加磁盘队列（jsonl，一行一条），容量上限丢最旧的。"""
         path = self.get_plugin_config("inbox_queue_path", "/config/inbox_queue.jsonl").strip()
         cap = max(100, int(self.get_plugin_config("inbox_queue_max", 5000) or 5000))
-        try:
-            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-            existing = []
-            if os.path.exists(path):
-                with open(path, "r", encoding="utf-8") as f:
-                    existing = [l for l in f if l.strip()]
-            merged = existing + [json.dumps(it, ensure_ascii=False) for it, _ in buf]
-            overflow = len(merged) - cap
-            if overflow > 0:
-                merged = merged[overflow:]
-                self.stats["dropped"] += overflow
-            tmp = path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                f.write("\n".join(merged) + ("\n" if merged else ""))
-            os.replace(tmp, path)
-            self.stats["queued"] = len(merged)
-            for _, rec in buf:
-                rec["action"] = "failed"
-                rec["detail"] = f"投递失败已落盘队列（水位 {len(merged)}）"
-            self.logger.warning(f"资料池投递失败，已落盘队列（{len(merged)}条）: {err}")
-        except Exception as e:
-            self.stats["dropped"] += len(buf)
-            for _, rec in buf:
-                rec["action"] = "failed"
-                rec["detail"] = f"投递失败且落盘失败，丢弃"
-            self.logger.error(f"落盘队列失败，丢弃 {len(buf)} 条: {e}")
+        with self._queue_lock:
+            try:
+                os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+                existing = []
+                if os.path.exists(path):
+                    with open(path, "r", encoding="utf-8") as f:
+                        existing = [l for l in f if l.strip()]
+                merged = existing + [json.dumps(it, ensure_ascii=False) for it, _ in buf]
+                overflow = len(merged) - cap
+                if overflow > 0:
+                    merged = merged[overflow:]
+                    self.stats["dropped"] += overflow
+                tmp = path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    f.write("\n".join(merged) + ("\n" if merged else ""))
+                os.replace(tmp, path)
+                self.stats["queued"] = len(merged)
+                for _, rec in buf:
+                    rec["action"] = "failed"
+                    rec["detail"] = f"投递失败已落盘队列（水位 {len(merged)}）"
+                self.logger.warning(f"资料池投递失败，已落盘队列（{len(merged)}条）: {err}")
+            except Exception as e:
+                self.stats["dropped"] += len(buf)
+                for _, rec in buf:
+                    rec["action"] = "failed"
+                    rec["detail"] = f"投递失败且落盘失败，丢弃"
+                self.logger.error(f"落盘队列失败，丢弃 {len(buf)} 条: {e}")
 
     def _retry_queue(self) -> int:
         """补投磁盘队列。只删本次成功投递的条目（按 source_id 对应），
@@ -333,6 +336,10 @@ class DingTalkPushPlugin(Plugin):
         path = self.get_plugin_config("inbox_queue_path", "/config/inbox_queue.jsonl").strip()
         if not os.path.exists(path):
             return 0
+        with self._queue_lock:
+            return self._retry_queue_locked(path)
+
+    def _retry_queue_locked(self, path: str) -> int:
         try:
             with open(path, "r", encoding="utf-8") as f:
                 lines = [l for l in f if l.strip()]
