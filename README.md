@@ -152,6 +152,20 @@ python -m venv .venv-bridge
 500 个会话不再每轮全查；`FULL_SWEEP_EVERY` 轮兜底一次全量扫描，防极端漏读。
 `state.json` 兼容旧格式（新增 `session_last_time` 字段自动迁移）。
 
+## 便携包（免安装，推荐分发方式）
+
+不想装 Python/venv 时，在仓库根目录双击或执行：
+
+```bat
+build_portable.bat
+```
+
+自动生成 `dist\wechat-bridge-portable\`（官方 embeddable Python 64 位 + 最小依赖 +
+本项目文件 + 启动脚本），解压即用、免安装、无 PyInstaller 杀软误报问题。
+产物里：`run.bat` 启动面板+采集，`run-dry.bat` 单次 dry-run（首次使用
+**必须先跑 dry-run 并按 `docs/真机验证纪律-小号先行.md` 执行**），文档在 `docs\`。
+微信大版本升级后更新方式：重跑 `build_portable.bat` 即重建。
+
 ## familysql 资料池投递（与 master 管理台同构）
 
 面板 **⚙ 设置** 里可配置，保存即热重载（配置持久化到 `bridge/data/config.json`）：
