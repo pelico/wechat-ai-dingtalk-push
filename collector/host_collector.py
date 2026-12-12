@@ -260,16 +260,26 @@ def run_loop(db, state: dict[str, Any], deliver, *,
 
     deliver(msgs) -> bool：交付函数。HTTP 模式传 push()，一体化模式传
     桥的 ingest_messages 包装；返回 False 视为失败，水位回滚下轮重推。
+
+    失败策略（不静默）：
+    - 普通异常：每轮打印完整错误，固定间隔重试；
+    - 密钥缺失（微信未登录/新库未提取）：打印节流 + 间隔退避（10s→60s 封顶），
+      每 5 轮失败重建一次 WeChatDB——重建会重走「缓存→内存扫描」，
+      微信一登录密钥即自愈，无需手动重启。
     """
     poll = 0
+    consec_key_fail = 0
+    REBUILD_EVERY = 5
     while True:
         poll += 1
+        delay = POLL_INTERVAL
         try:
             full_sweep = force_full or (poll % FULL_SWEEP_EVERY == 0)
             # 快照：collect_once 会就地推进水位，推送失败 / dry-run 时整体回滚，
             # 保证「不丢消息」语义——成功才提交，失败下轮重推
             before = copy.deepcopy(state)
             msgs = collect_once(db, state, full_sweep=full_sweep)
+            consec_key_fail = 0
             if msgs:
                 print(f"[info] 拉取 {len(msgs)} 条新消息")
                 if dry_run:
@@ -289,10 +299,27 @@ def run_loop(db, state: dict[str, Any], deliver, *,
             print("\n[info] 已停止")
             break
         except Exception as e:
-            print(f"[error] 采集异常: {e}", file=sys.stderr)
+            msg = str(e)
+            key_missing = ("无可用密钥" in msg) or ("未检测到 Weixin.exe" in msg)
+            if key_missing:
+                consec_key_fail += 1
+                delay = min(POLL_INTERVAL * max(1, consec_key_fail), 60)
+                if consec_key_fail == 1 or consec_key_fail % 30 == 0:
+                    print(f"[error] {msg}", file=sys.stderr)
+                    print(f"[info] 等待微信登录后自愈（第 {consec_key_fail} 次失败，"
+                          f"下次重试 {delay}s 后）", file=sys.stderr)
+                if consec_key_fail % REBUILD_EVERY == 0:
+                    print("[info] 尝试重建 WeChatDB（若微信已登录即恢复密钥）", file=sys.stderr)
+                    try:
+                        db = build_db()
+                        print("[ok] WeChatDB 已重建", file=sys.stderr)
+                    except Exception as be:
+                        print(f"[warn] 重建失败: {be}", file=sys.stderr)
+            else:
+                print(f"[error] 采集异常: {e}", file=sys.stderr)
         if once:
             break
-        time.sleep(POLL_INTERVAL)
+        time.sleep(delay)
 
 
 def main() -> None:
