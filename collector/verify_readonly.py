@@ -29,10 +29,10 @@ db = load_sub("db")
 loaded = sorted(k for k in sys.modules if k.startswith("wechatauto"))
 print(f"[info] 已加载的 wechatauto 模块: {loaded}")
 
-FORBIDDEN = ["wx", "guia", "moment", "media", "auto_download", "recall", "msgs"]
-bad = [k for k in loaded if any(k == f"wechatauto.{f}" or k.startswith(f"wechatauto.{f}.") for f in FORBIDDEN)]
+ALLOWED = {"wechatauto", "wechatauto.logger", "wechatauto.db", "wechatauto.param"}
+bad = set(loaded) - ALLOWED
 if bad:
-    print(f"[FAIL] 检测到不应加载的模块: {bad}")
+    print(f"[FAIL] 检测到白名单外的 wechatauto 模块: {sorted(bad)}")
     raise SystemExit(1)
 
 print("[PASS] 未加载任何写/界面/朋友圈/媒体模块")

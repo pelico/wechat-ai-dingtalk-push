@@ -51,13 +51,16 @@ ALLOW_CHATS = {c.strip() for c in os.getenv("COLLECT_CHATS", "").split(",") if c
 # ---------------------------------------------------------------------------
 # 红线 2：运行时 import 审计钩子（必须在加载 wechatauto 之前安装）
 # ---------------------------------------------------------------------------
-# 发送/UIA/朋友圈/媒体下载模块，以及界面能力库。db.py 的依赖链
-# （cryptography/colorama/zstandard/pywin32/requests）均不在名单内。
-_FORBIDDEN_IMPORTS = (
-    "pyautogui", "uiautomation", "winrt", "comtypes", "cv2", "PIL", "numpy",
-    "wechatauto.wx", "wechatauto.guia", "wechatauto.moment", "wechatauto.media",
-    "wechatauto.auto_download", "wechatauto.recall", "wechatauto.msgs",
+# 界面能力库黑名单：发送/UIA/OCR/图像识别相关第三方库，一个都不许进内存。
+# （db.py 的真实依赖 cryptography/colorama/zstandard/pywin32/requests 均不在名单内）
+_FORBIDDEN_LIBS = (
+    "pyautogui", "uiautomation", "winrt", "winsdk", "comtypes",
+    "cv2", "PIL", "numpy", "pywinauto",
 )
+# wechatauto 子模块白名单：db.py 实际依赖只有 logger（及 logger 带出的 param）。
+# 其余子模块（wx/guia/moment/media/uia_driver/forward/sender/accessibility/
+# auto_download/recall/msgs/uia/ui/...）一律在 import 处即拦，不靠事后兜底。
+_READONLY_WECHATAUTO = {"logger", "db", "param"}
 
 
 def install_import_guard() -> None:
@@ -69,11 +72,17 @@ def install_import_guard() -> None:
     def _guard(event, args):
         if event == "import" and args:
             name = args[0] or ""
-            for f in _FORBIDDEN_IMPORTS:
+            for f in _FORBIDDEN_LIBS:
                 if name == f or name.startswith(f + "."):
-                    raise ImportError(f"[红线] 禁止的 import: {name}")
+                    raise ImportError(f"[红线] 禁止的界面能力库 import: {name}")
+            if name == "wechatauto" or name.startswith("wechatauto."):
+                sub = name.split(".")[1] if "." in name else ""
+                # 空包壳已注入 sys.modules 时合法路径不会触发裸包名 import 事件；
+                # 触发了说明有人在走正常 import（会执行 __init__.py 拉起全部模块）→ 拦
+                if not sub or sub not in _READONLY_WECHATAUTO:
+                    raise ImportError(f"[红线] 非只读模块 import: {name}")
     sys.addaudithook(_guard)
-    print("[pass] import 审计钩子已安装（红线 2/3）")
+    print("[pass] import 审计钩子已安装（红线 2/3：wechatauto 白名单 + 界面库黑名单）")
 
 
 # ---------------------------------------------------------------------------
