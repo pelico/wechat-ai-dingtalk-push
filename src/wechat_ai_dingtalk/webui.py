@@ -49,6 +49,7 @@ class PluginWebUI:
         app.router.add_post("/api/config", self._set_config)
         app.router.add_post("/api/test-familysql", self._test_familysql)
         app.router.add_post("/api/flush-now", self._flush_now)
+        app.router.add_get("/api/dbmap", self._dbmap)
         runner = web.AppRunner(app)
         await runner.setup()
         site = web.TCPSite(runner, "0.0.0.0", self.port)
@@ -103,6 +104,18 @@ class PluginWebUI:
         items = list(self.plugin.history)[-limit:]
         items.reverse()  # 最新在前
         return web.json_response({"messages": items})
+
+    async def _dbmap(self, request):
+        """调试：框架数据库服务维护的消息表→会话用户名映射（排查 self 消息会话归属用）"""
+        if err := self._guard(request):
+            return err
+        svc = getattr(getattr(self.plugin, "bot", None), "database_service", None)
+        if not svc:
+            return web.json_response({"error": "database_service 不可用"}, status=503)
+        with svc._lock:
+            tables = {t: u for (p, t), u in getattr(svc, "_table_username_map", {}).items()}
+            paths = sorted({str(p) for (p, t) in getattr(svc, "_table_username_map", {})})
+        return web.json_response({"tables": tables, "db_paths": paths})
 
     async def _chats(self, request):
         if err := self._guard(request):
