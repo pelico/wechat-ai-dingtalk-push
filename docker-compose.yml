@@ -1,9 +1,26 @@
 services:
+  # 凭据防呆闸门（fail-closed）：.env 缺失、凭据为空或仍是 __PASS__/__TOKEN__ 占位符 → 拒绝启动。
+  # 覆盖 Runbook 的 cp .env.example .env 直连路径（不经过 build.sh 替换），防鉴权形同虚设
+  token-guard:
+    image: ${IMAGE:-wechat-ai-dingtalk:latest}
+    container_name: wechat-ai-token-guard
+    entrypoint: ["sh", "-c"]
+    command:
+      - 'for v in "$$PASSWORD" "$$DASH_PASS" "$$MCP_TOKEN"; do case "$$v" in ""|"__PASS__"|"__TOKEN__") echo "[guard] .env 凭据为空或仍是占位符，拒绝启动。运行 build.sh 自动生成 .env，或手工填好凭据后再 docker compose up -d" >&2; exit 1;; esac; done; echo "[guard] 凭据校验通过"'
+    environment:
+      PASSWORD: ${PASSWORD:-}
+      DASH_PASS: ${WECHAT_AI_DASHBOARD_PASSWORD:-}
+      MCP_TOKEN: ${WECHAT_AI_MCP_TOKEN:-}
+    restart: "no"
+
   wechat-ai:
     image: ${IMAGE:-wechat-ai-dingtalk:latest}
     container_name: wechat-ai-dingtalk
     hostname: wechat-ai
     privileged: true
+    depends_on:
+      token-guard:
+        condition: service_completed_successfully
     environment:
       - PUID=${PUID:-1000}
       - PGID=${PGID:-100}

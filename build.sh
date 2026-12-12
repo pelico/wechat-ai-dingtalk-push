@@ -21,10 +21,11 @@ fi
 
 # 1.7 纯读模式补丁：窗口视觉初始化循环加开关（WECHAT_AI_WINDOW_INIT=0 跳过）
 #     RPA 写操作禁用时该循环只在登录等待期做高频截图（CPU 热点），消息读取走 DB，不依赖窗口
+#     红线：此开关本身是补丁加的——补丁失败=开关静默失效=截图循环回归，必须硬门禁
 if ! grep -q "WECHAT_AI_WINDOW_INIT" upstream/src/wechat_ai_bot/bot.py 2>/dev/null; then
     git -C upstream apply ../patches/window-init-gate.patch \
         || git -C upstream apply --3way ../patches/window-init-gate.patch \
-        || echo "[patch] window-init-gate 应用失败（上游可能已变更），继续构建"
+        || { echo "[guard] window-init-gate 补丁应用失败（上游已变更）。WECHAT_AI_WINDOW_INIT 开关会静默失效，截图循环回归。请人工适配补丁后重跑"; exit 1; }
     echo "[patch] 已应用 window-init-gate.patch"
 fi
 
@@ -43,6 +44,12 @@ if [ ! -f .env ]; then
 fi
 mkdir -p config/logs
 [ -f config/config.yaml ] || cp config.example.yaml config/config.yaml
+
+# 4.5 防呆：.env 凭据仍是占位符（如手工 cp .env.example .env 没替换）→ 拒绝启动，防鉴权形同虚设
+if grep -q -e '__PASS__' -e '__TOKEN__' .env; then
+    echo "[guard] .env 里还有 __PASS__/__TOKEN__ 占位符，拒绝启动。删掉 .env 重跑 build.sh 自动生成随机凭据，或手工填写"
+    exit 1
+fi
 
 # 5. 启动
 docker compose up -d
