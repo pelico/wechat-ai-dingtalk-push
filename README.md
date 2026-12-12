@@ -1,8 +1,31 @@
 # 微信只读桥（wechat-bridge）
 
-目标：用 wechatauto-replica 的**纯 DB 只读路线**采集消息，经桥服务在浏览器展示，最终桥服务运行在 Docker。
+目标：用 wechatauto-replica 的**纯 DB 只读路线**采集微信消息，在本机浏览器面板展示。
+
+**两种运行模式**：
+
+- **模式 A · 一体化单进程（推荐，默认）**：采集器与面板在同一台 Windows 机器，
+  `python run_all.py` 一条命令启动，无需 Docker
+- **模式 B · 分离模式（Docker）**：面板要跑在别的机器/容器时才用，
+  采集器经 HTTP 推送到远端桥
 
 ## 架构与红线
+
+### 模式 A：一体化单进程（默认）
+
+```
+Windows 单机 · 一个 python 进程
+┌──────────────────────────────────────────────┐
+│ run_all.py                                    │
+│  ├─ 主线程：只读采集循环                        │
+│  │    wechatauto.db（只读模块，内存取钥）        │
+│  │    └─ 进程内直存 ingest_messages()           │
+│  └─ 后台线程：uvicorn Web（127.0.0.1:8765）     │
+│       /api/messages · /api/stats · 前端面板     │
+└──────────────────────────────────────────────┘
+```
+
+### 模式 B：分离（Docker，可选）
 
 ```
 Windows 宿主机                              Docker 容器
@@ -14,7 +37,10 @@ Windows 宿主机                              Docker 容器
 └──────────────────────────┘              └────────────────────┘
 ```
 
-**为什么这样分层**：wechatauto-replica 提取密钥需要读取宿主机微信进程内存（OpenProcess + ReadProcessMemory），Linux 容器内无法访问宿主机进程。所以采集必须在宿主机，桥服务可以容器化。
+**为什么采集必须在宿主机**：wechatauto-replica 提取密钥需要读取宿主机微信进程
+内存（OpenProcess + ReadProcessMemory），Linux 容器内无法访问宿主机进程。
+Web 面板没有这个约束——所以同机就合并为一个进程（模式 A），
+只有面板要部署到别的机器时才拆开走 HTTP（模式 B）。
 
 **只读红线（三层强制，不再依赖自觉）**：
 
@@ -48,9 +74,10 @@ Windows 宿主机                              Docker 容器
 
 ## 目录
 
-- `collector/host_collector.py` — 宿主机只读采集器（增量轮询 + HTTP 推送）
+- `run_all.py` — 一体化入口：采集 + Web 单进程（模式 A）
+- `collector/host_collector.py` — 只读采集器（增量轮询；模式 A 进程内直存 / 模式 B HTTP 推送）
 - `collector/verify_readonly.py` — 独立只读边界验证脚本
-- `bridge/` — FastAPI 桥服务 + 前端 + Dockerfile + docker-compose.yml
+- `bridge/` — FastAPI 桥服务 + 前端 + Dockerfile + docker-compose.yml（模式 B）
 
 ## 运行（两种模式）
 
