@@ -466,8 +466,10 @@ def run_loop(db, state: dict[str, Any], deliver, *,
         # 的起点不是为本号算的。标记不是当前账号就清空重种（SEED_ON_FIRST_RUN：以当前最新
         # 为起点，不回灌历史）。升级前写的旧水位没有标记，同样重种一次。
         if state.get("_account") != expected_account:
-            print(f"[info] 水位文件不属于当前账号（{state.get('_account') or '无标记'} → "
-                  f"{expected_account}），已清空并以当前最新为起点重新种水位", flush=True)
+            if state.get("seq") or state.get("_account"):
+                # 全新的空水位不算「换号」，不出声
+                print(f"[info] 水位文件不属于当前账号（{state.get('_account') or '无标记'} → "
+                      f"{expected_account}），已清空并以当前最新为起点重新种水位", flush=True)
             state.clear()
         state["_account"] = expected_account
     REBUILD_EVERY = 5
