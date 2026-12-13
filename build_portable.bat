@@ -1,52 +1,59 @@
 @echo off
 setlocal enabledelayedexpansion
-chcp 65001 >nul
-title WeChat Bridge ä¾¿æºåŒ…æž„å»º
+chcp 936 >nul
+title WeChat Bridge ±ãÐ¯°ü¹¹½¨
 
 rem ============================================================
-rem  build_portable.bat â€” ç”Ÿæˆå…å®‰è£…ä¾¿æºåŒ…
-rem  äº§ç‰©: dist\wechat-bridge-portable\
-rem    python\   å®˜æ–¹ embeddable Python 3.11 (amd64) + æœ€å°ä¾èµ–
-rem    app\      æœ¬é¡¹ç›®ä»£ç  (run_all.py / collector / bridge)
-rem    docs\     æ–‡æ¡£ï¼ˆå«çœŸæœºéªŒè¯çºªå¾‹ï¼‰
-rem    run.bat   å¯åŠ¨é¢æ¿+é‡‡é›†    run-dry.bat  å•æ¬¡ dry-run
+rem  build_portable.bat ¡ª Éú³ÉÃâ°²×°±ãÐ¯°ü
+rem  ²úÎï: dist\wechat-bridge-portable\
+rem    python\   ¹Ù·½ embeddable Python 3.11 (amd64) + ×îÐ¡ÒÀÀµ
+rem    app\      ±¾ÏîÄ¿´úÂë (run_all.py / collector / bridge)
+rem    docs\     ÎÄµµ£¨º¬Õæ»úÑéÖ¤¼ÍÂÉ£©
+rem    run.bat   Æô¶¯Ãæ°å+²É¼¯    run-dry.bat  µ¥´Î dry-run
 rem
-rem  çº¢çº¿è¯´æ˜Ž: æœ¬è„šæœ¬ä»¥ --no-deps å®‰è£… wechatauto-replicaï¼Œ
-rem  ç•Œé¢åº“(pyautogui/uiautomation/opencv ç­‰)ä¸ä¼šè¿›å…¥äº§ç‰©ï¼›
-rem  ä¾¿æº python æ˜¯ç£ç›˜ä¸Šçš„çœŸå®žçŽ¯å¢ƒï¼Œé‡‡é›†å™¨çš„åŠ è½½éš”ç¦»/å®¡è®¡é’©å­
-rem  åŽŸæ ·ç”Ÿæ•ˆã€‚éœ€è¦è”ç½‘ï¼ˆä¸‹è½½ Python zip ä¸Ž pip ä¾èµ–ï¼‰ã€‚
+rem  ºìÏßËµÃ÷: ±¾½Å±¾ÒÔ --no-deps °²×° wechatauto-replica£¬
+rem  ½çÃæ¿â(pyautogui/uiautomation/opencv µÈ)²»»á½øÈë²úÎï£»
+rem  ±ãÐ¯ python ÊÇ´ÅÅÌÉÏµÄÕæÊµ»·¾³£¬²É¼¯Æ÷µÄ¼ÓÔØ¸ôÀë/Éó¼Æ¹³×Ó
+rem  Ô­ÑùÉúÐ§¡£ÐèÒªÁªÍø£¨ÏÂÔØ Python zip Óë pip ÒÀÀµ£©¡£
 rem ============================================================
 
 set PY_VER=3.11.9
 set PY_ZIP=python-%PY_VER%-embed-amd64.zip
 set PY_URL=https://www.python.org/ftp/python/%PY_VER%/%PY_ZIP%
 set DIST=dist\wechat-bridge-portable
+rem ÒÀÀµ»º´æ£ºÊ×´Î¹¹½¨×°ºÃºóÕû·Ý python »·¾³»ØÐ´µ½ vendor£¬Ö®ºóÖØ½¨Ö±½Ó¸´ÓÃ£¬
+rem ²»ÔÙÁªÍøÏÂÔØ£¨Ê×´ÎÄÇ 11MB ½âÊÍÆ÷ + ÒÀÀµÔÚ±¾»úÔøÂýµ½ 30 ·ÖÖÓ£©¡£
+set VENDOR=vendor
+set PYENV=%VENDOR%\pyenv-%PY_VER%-amd64
 
-echo [1/6] æ£€æŸ¥æºæ–‡ä»¶...
+echo [1/6] ¼ì²éÔ´ÎÄ¼þ...
 if not exist run_all.py            goto :fail_nosrc
 if not exist collector\host_collector.py goto :fail_nosrc
 if not exist bridge\app.py         goto :fail_nosrc
 if not exist bridge\static\index.html goto :fail_nosrc
+if not exist single_instance.py    goto :fail_nosrc
 
-echo [2/6] æ¸…ç†å¹¶åˆ›å»ºç›®å½•...
+echo [2/6] ÇåÀí²¢´´½¨Ä¿Â¼...
 if exist "%DIST%" rmdir /s /q "%DIST%"
 mkdir "%DIST%\python" 2>nul
 mkdir "%DIST%\app" 2>nul
 if errorlevel 1 goto :fail
 
-echo [3/6] ä¸‹è½½ Python %PY_VER% embeddable (amd64)...
+rem ---- Python ÔËÐÐ»·¾³£ºÓÅÏÈÓÃ±¾µØ»º´æ£¬»º´æÈ±Ê§²ÅÁªÍø ----
+if exist "%PYENV%\python.exe" goto :pyenv_cached
+echo [3/6] ÏÂÔØ Python %PY_VER% embeddable (amd64)...
 echo        %PY_URL%
 curl.exe -L -f -sS -o "%TEMP%\%PY_ZIP%" "%PY_URL%"
 if errorlevel 1 (
-    echo        curl ä¸å¯ç”¨ï¼Œæ”¹ç”¨ PowerShell ä¸‹è½½...
+    echo        curl ²»¿ÉÓÃ£¬¸ÄÓÃ PowerShell ÏÂÔØ...
     powershell -NoProfile -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -Uri '%PY_URL%' -OutFile '%TEMP%\%PY_ZIP%'"
     if errorlevel 1 goto :fail
 )
-echo        è§£åŽ‹...
+echo        ½âÑ¹...
 powershell -NoProfile -Command "Expand-Archive -Force '%TEMP%\%PY_ZIP%' '%CD%\%DIST%\python'"
 if errorlevel 1 goto :fail
 
-rem å¯ç”¨ site-packagesï¼ˆembeddable é»˜è®¤å…³é—­ import siteï¼‰
+rem ÆôÓÃ site-packages£¨embeddable Ä¬ÈÏ¹Ø±Õ import site£©
 (
     echo python311.zip
     echo .
@@ -54,7 +61,7 @@ rem å¯ç”¨ site-packagesï¼ˆembeddable é»˜è®¤å…³é—­ import siteï¼‰
     echo import site
 ) > "%DIST%\python\python311._pth"
 
-echo        å®‰è£… pip...
+echo        °²×° pip...
 curl.exe -L -f -sS -o "%TEMP%\get-pip.py" https://bootstrap.pypa.io/get-pip.py
 if errorlevel 1 (
     powershell -NoProfile -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -Uri 'https://bootstrap.pypa.io/get-pip.py' -OutFile '%TEMP%\get-pip.py'"
@@ -63,36 +70,55 @@ if errorlevel 1 (
 "%DIST%\python\python.exe" "%TEMP%\get-pip.py" --no-warn-script-location -q
 if errorlevel 1 goto :fail
 
-echo [4/6] å®‰è£…ä¾èµ–ï¼ˆæœ€å°åŒ–ï¼šå…ˆ no-deps è£…é‡‡é›†æ ¸å¿ƒï¼Œå†è£…æ¡¥ä¾èµ–ï¼‰...
+echo [4/6] °²×°ÒÀÀµ£¨×îÐ¡»¯£ºÏÈ no-deps ×°²É¼¯ºËÐÄ£¬ÔÙ×°ÇÅÒÀÀµ£©...
 "%DIST%\python\python.exe" -m pip install -q --no-deps wechatauto-replica==1.3.0.3
 if errorlevel 1 goto :fail
 "%DIST%\python\python.exe" -m pip install -q cryptography colorama zstandard requests pywin32 fastapi uvicorn
 if errorlevel 1 goto :fail
 
-echo [5/6] å¤åˆ¶é¡¹ç›®æ–‡ä»¶...
+rem ×°ºÃµÄ»·¾³Õû·Ý´æÎª»º´æ£ºÏÂ´ÎÖØ½¨×ß :pyenv_cached£¬²»ÔÙÅöÍøÂç
+if not exist "%VENDOR%" mkdir "%VENDOR%"
+echo        »ØÐ´ÒÀÀµ»º´æµ½ %PYENV%£¨ÏÂ´ÎÖØ½¨ÎÞÐèÁªÍø£©...
+if exist "%PYENV%" rmdir /s /q "%PYENV%"
+xcopy /e /i /y /q "%DIST%\python" "%PYENV%" >nul
+if errorlevel 1 echo        [warn] »º´æÐ´ÈëÊ§°Ü£¨²»Ó°Ïì±¾´Î²úÎï£¬Ö»ÊÇÏÂ´Î»¹µÃÁªÍø£©
+goto :pyenv_ready
+
+:pyenv_cached
+echo [3/6] ÃüÖÐ±¾µØ»º´æ %PYENV%
+echo        Ìø¹ýÏÂÔØ½âÊÍÆ÷Óë pip °²×°£¨ÀëÏß¿ÉÓÃ£¬ÖØ½¨Ö»Ðè¼¸Ê®Ãë£©
+xcopy /e /i /y /q "%PYENV%" "%DIST%\python" >nul
+if errorlevel 1 goto :fail
+echo [4/6] ÒÀÀµÀ´×Ô»º´æ£¬Ìø¹ý pip
+
+:pyenv_ready
+echo [5/6] ¸´ÖÆÏîÄ¿ÎÄ¼þ...
 xcopy /e /i /y collector "%DIST%\app\collector" >nul
 if errorlevel 1 goto :fail
 xcopy /e /i /y bridge    "%DIST%\app\bridge"    >nul
 if errorlevel 1 goto :fail
 copy /y run_all.py "%DIST%\app\" >nul
+copy /y single_instance.py "%DIST%\app\" >nul
+copy /y launcher.py    "%DIST%\app\" >nul
+copy /y stop_bridge.py "%DIST%\app\" >nul
 copy /y README.md  "%DIST%\app\" >nul
 if exist docs xcopy /e /i /y docs "%DIST%\docs" >nul
 
-rem æ•°æ®ç›®å½•å¿…é¡»æ¸…ç©ºï¼šxcopy ä¼šæŠŠæœ¬æœºçš„ messages.jsonï¼ˆçœŸå®žèŠå¤©è®°å½•ï¼‰ã€
-rem sessions.jsonã€familysql_queue.jsonlï¼ˆå¾…æŠ•æ¶ˆæ¯ï¼‰ä»¥åŠ config.json
-rem ï¼ˆfamilysql åœ°å€ / Token / ç™½åå•ï¼‰ä¸€èµ·æ‰“è¿›äº§ç‰© â€”â€” é‚£ç­‰äºŽæŠŠèŠå¤©è®°å½•
-rem è¿žåŒå‡­æ®åˆ†å‘ç»™åˆ«äººã€‚äº§ç‰©åªå¸¦ç©ºç›®å½•ï¼Œé¦–æ¬¡è¿è¡Œè‡ªåŠ¨é‡å»ºã€‚
+rem Êý¾ÝÄ¿Â¼±ØÐëÇå¿Õ£ºxcopy »á°Ñ±¾»úµÄ messages.json£¨ÕæÊµÁÄÌì¼ÇÂ¼£©¡¢
+rem sessions.json¡¢familysql_queue.jsonl£¨´ýÍ¶ÏûÏ¢£©ÒÔ¼° config.json
+rem £¨familysql µØÖ· / Token / °×Ãûµ¥£©Ò»Æð´ò½ø²úÎï ¡ª¡ª ÄÇµÈÓÚ°ÑÁÄÌì¼ÇÂ¼
+rem Á¬Í¬Æ¾¾Ý·Ö·¢¸ø±ðÈË¡£²úÎïÖ»´ø¿ÕÄ¿Â¼£¬Ê×´ÎÔËÐÐ×Ô¶¯ÖØ½¨¡£
 if exist "%DIST%\app\bridge\data" rmdir /s /q "%DIST%\app\bridge\data"
 mkdir "%DIST%\app\bridge\data" 2>nul
 if exist "%DIST%\app\bridge\__pycache__" rmdir /s /q "%DIST%\app\bridge\__pycache__"
 if exist "%DIST%\app\collector\__pycache__" rmdir /s /q "%DIST%\app\collector\__pycache__"
 
-rem è‡ªæ£€ï¼šäº§ç‰©é‡Œä¸å…è®¸å‡ºçŽ°ä»»ä½•çœŸå®žæ•°æ®æ–‡ä»¶ï¼Œå‡ºçŽ°å³æž„å»ºå¤±è´¥
+rem ×Ô¼ì£º²úÎïÀï²»ÔÊÐí³öÏÖÈÎºÎÕæÊµÊý¾ÝÎÄ¼þ£¬³öÏÖ¼´¹¹½¨Ê§°Ü
 if exist "%DIST%\app\bridge\data\messages.json" goto :fail_leak
 if exist "%DIST%\app\bridge\data\config.json"   goto :fail_leak
 if exist "%DIST%\app\bridge\data\familysql_queue.jsonl" goto :fail_leak
 
-echo [6/6] ç”Ÿæˆå¯åŠ¨è„šæœ¬...
+echo [6/6] Éú³ÉÆô¶¯½Å±¾...
 (
     echo @echo off
     echo title WeChat Bridge
@@ -109,43 +135,62 @@ echo [6/6] ç”Ÿæˆå¯åŠ¨è„šæœ¬...
     echo pause
 ) > "%DIST%\run-dry.bat"
 
-rem æ¸…ç†ä¸´æ—¶æ–‡ä»¶
+rem Ò»¼üÆô¶¯£ºÎÞºÚ´°ºóÌ¨Æð·þÎñ + ×Ô¶¯¿ªÃæ°å£»ÒÑÔÚÅÜÔòÖ»ÌáÊ¾²¢¿ªÃæ°å
+(
+    echo @echo off
+    echo cd /d "%%~dp0app"
+    echo "..\python\pythonw.exe" -X utf8 -u launcher.py %%*
+) > "%DIST%\start.bat"
+
+rem Ò»¼üÍ£Ö¹£º°´¶Ë¿ÚÕÒÊôÖ÷£¬½áÊøÕû¿Ã½ø³ÌÊ÷£¨ÎÞ´°ÔËÐÐÃ»ÓÐºÚ´°¿É¹Ø£©
+(
+    echo @echo off
+    echo cd /d "%%~dp0app"
+    echo "..\python\pythonw.exe" -X utf8 stop_bridge.py %%*
+) > "%DIST%\stop.bat"
+
+rem ÇåÀíÁÙÊ±ÎÄ¼þ
 del /q "%TEMP%\%PY_ZIP%" 2>nul
 del /q "%TEMP%\get-pip.py" 2>nul
 
 echo.
 echo ============================================================
-echo  æž„å»ºå®Œæˆ: %CD%\%DIST%
+echo  ¹¹½¨Íê³É: %CD%\%DIST%
 echo.
-echo  é¦–æ¬¡ä½¿ç”¨ï¼ˆåŠ¡å¿…æŒ‰ docs\çœŸæœºéªŒè¯çºªå¾‹-å°å·å…ˆè¡Œ.md æ‰§è¡Œï¼‰:
-echo    1. ç¡®è®¤å¾®ä¿¡å·²ç™»å½•, åŒå‡» run-dry.bat å•æ¬¡è¯•è·‘
-echo       é€šè¿‡æ ‡å‡†: ä¸¤è¡Œ [pass] + æ‰“å°çœŸå®žæ¶ˆæ¯ + æ—  [error]
-echo    2. è§‚å¯Ÿç‚¹ 1ï¼ˆ30 åˆ†é’Ÿè´¦å·æ— å¼‚å¸¸ï¼‰åŽ, åŒå‡» run.bat å¸¸é©»
-echo       æµè§ˆå™¨æ‰“å¼€ http://127.0.0.1:8765 æŸ¥çœ‹é¢æ¿
+echo  Ê×´ÎÊ¹ÓÃ£¨Îñ±Ø°´ docs\Õæ»úÑéÖ¤¼ÍÂÉ-Ð¡ºÅÏÈÐÐ.md Ö´ÐÐ£©:
+echo    1. È·ÈÏÎ¢ÐÅÒÑµÇÂ¼, Ë«»÷ run-dry.bat µ¥´ÎÊÔÅÜ
+echo       Í¨¹ý±ê×¼: Á½ÐÐ [pass] + ´òÓ¡ÕæÊµÏûÏ¢ + ÎÞ [error]
+echo    2. ¹Û²ìµã 1£¨30 ·ÖÖÓÕËºÅÎÞÒì³££©ºó, Ë«»÷ start.bat ºóÌ¨³£×¤
+echo       £¨×Ô¶¯´ò¿ªÃæ°å£¬ÎÞºÚ´°£»ÒÑÔÚÔËÐÐÊ±»áÌáÊ¾¶ø²»ÖØ¸´Æô¶¯£©
+echo       Ãæ°å: http://127.0.0.1:8765    Í£Ö¹: Ë«»÷ stop.bat
+echo       run.bat ÊÇ´øÈÕÖ¾´°¿ÚµÄÇ°Ì¨Ä£Ê½£¬ÅÅÕÏÊ±ÓÃ
 echo.
-echo  è‡ªæ£€: "..\python" å†…å·²è£… wechatauto-replica==1.3.0.3 --no-deps
-echo  æ›´æ–°: å¾®ä¿¡å‡çº§åŽé‡è·‘æœ¬è„šæœ¬å³å¯é‡å»º
+echo  ÒÀÀµ»º´æ: %PYENV%
+echo    ÒÑ´æÔÚÔòÌø¹ýÁªÍø£¨±¾´ÎÈôÎªÏÂÔØ°²×°£¬ÒÑ×Ô¶¯»ØÐ´£©
+echo    ÏëÇ¿ÖÆÖØ×°ÒÀÀµ: É¾µô¸ÃÄ¿Â¼ºóÖØÅÜ±¾½Å±¾
+echo  ×Ô¼ì: python ÄÚÒÑ×° wechatauto-replica==1.3.0.3 --no-deps
+echo  ¸üÐÂ: Î¢ÐÅÉý¼¶ºóÖØÅÜ±¾½Å±¾¼´¿ÉÖØ½¨
 echo ============================================================
 pause
 exit /b 0
 
 :fail_nosrc
-echo [é”™è¯¯] è¯·åœ¨ä»“åº“æ ¹ç›®å½•è¿è¡Œæœ¬è„šæœ¬ï¼ˆç¼ºå°‘ run_all.py / collector / bridgeï¼‰
+echo [´íÎó] ÇëÔÚ²Ö¿â¸ùÄ¿Â¼ÔËÐÐ±¾½Å±¾£¨È±ÉÙ run_all.py / collector / bridge£©
 pause
 exit /b 1
 
 :fail_leak
 echo.
-echo [é”™è¯¯] äº§ç‰©é‡Œæ®‹ç•™çœŸå®žæ•°æ®ï¼ˆmessages.json / config.json / familysql_queue.jsonlï¼‰ã€‚
-echo        è¿™ä¼šæŠŠèŠå¤©è®°å½•å’Œå¤–å‘å‡­æ®ä¸€èµ·åˆ†å‘å‡ºåŽ»ï¼Œå·²ä¸­æ­¢æž„å»ºã€‚
-echo        è¯·æ£€æŸ¥ [5/6] ä¹‹åŽçš„æ¸…ç†æ­¥éª¤æ˜¯å¦è¢«æ³¨é‡ŠæŽ‰ã€‚
+echo [´íÎó] ²úÎïÀï²ÐÁôÕæÊµÊý¾Ý£¨messages.json / config.json / familysql_queue.jsonl£©¡£
+echo        Õâ»á°ÑÁÄÌì¼ÇÂ¼ºÍÍâ·¢Æ¾¾ÝÒ»Æð·Ö·¢³öÈ¥£¬ÒÑÖÐÖ¹¹¹½¨¡£
+echo        Çë¼ì²é [5/6] Ö®ºóµÄÇåÀí²½ÖèÊÇ·ñ±»×¢ÊÍµô¡£
 pause
 exit /b 1
 
 :fail
 echo.
-echo [é”™è¯¯] æž„å»ºå¤±è´¥ï¼ŒæŸ¥çœ‹ä¸Šæ–¹æŠ¥é”™ä¿¡æ¯ã€‚å¸¸è§åŽŸå› :
-echo   - ç½‘ç»œä¸é€šï¼ˆPython zip / pypi ä¸‹è½½å¤±è´¥ï¼‰
-echo   - æ€è½¯æ‹¦æˆª python.exe å†™å…¥ï¼ˆåŠ å…¥ä¿¡ä»»åŽé‡è¯•ï¼‰
+echo [´íÎó] ¹¹½¨Ê§°Ü£¬²é¿´ÉÏ·½±¨´íÐÅÏ¢¡£³£¼ûÔ­Òò:
+echo   - ÍøÂç²»Í¨£¨Python zip / pypi ÏÂÔØÊ§°Ü£©
+echo   - É±ÈíÀ¹½Ø python.exe Ð´Èë£¨¼ÓÈëÐÅÈÎºóÖØÊÔ£©
 pause
 exit /b 1

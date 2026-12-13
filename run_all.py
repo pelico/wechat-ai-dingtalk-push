@@ -14,12 +14,17 @@
     python run_all.py --once --dry-run
     python run_all.py --web-only --demo   # 无微信环境只起面板（沙盒/演示数据预览）
 
+单实例约束：同机（同用户）只允许一个实例，靠 state.json 同目录的文件锁实现。
+已有实例在跑时，新的启动会直接退出（码 2）并说明占用者 PID；进程被杀后锁由
+操作系统自动释放，不会留"僵尸锁"。`--allow-multi` 可跳过（仅演示/排障）。
+
 环境变量与分离模式共用（BRIDGE_TOKEN / POLL_INTERVAL / COLLECT_CHATS 等，
 见 README）。桥监听地址固定 127.0.0.1:8765（BRIDGE_HOST / BRIDGE_PORT 可覆盖）。
 """
 from __future__ import annotations
 
 import argparse
+import atexit
 import os
 import sys
 import threading
@@ -27,14 +32,37 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+# ROOT 必须显式加入：便携包用的是 embeddable Python，带 ._pth 时
+# 不会像常规解释器那样把「脚本所在目录」放进 sys.path，
+# 于是同目录的 single_instance.py 会 ModuleNotFoundError。
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "collector"))
 
 import host_collector as hc  # noqa: E402
+import single_instance as si  # noqa: E402
 
 # 桥的数据目录默认放仓库内（分离模式的默认值是容器路径 /app/data）
 os.environ.setdefault("BRIDGE_DATA_DIR", str(ROOT / "bridge" / "data"))
 BRIDGE_HOST = os.getenv("BRIDGE_HOST", "127.0.0.1")
 BRIDGE_PORT = int(os.getenv("BRIDGE_PORT", "8765"))
+
+
+def _refuse_already_running(holder: dict) -> None:
+    """已有实例在跑：说清是谁、为什么不能起第二个，然后退出（退出码 2）。"""
+    msg = ("已经有一个实例在运行，本次启动已取消。\n"
+           f"  占用者：{si.describe(holder)}\n\n"
+           "同一台机器只允许一个实例——它和本进程共用 state.json（采集水位）\n"
+           "与微信库快照，两个一起跑会互相覆盖水位、重复采集投递。\n"
+           "要重启，请先停止已有实例。\n"
+           "（演示或排障可加 --allow-multi 跳过此检查）")
+    print("[error] " + msg, file=sys.stderr)
+    if sys.stdout is None:      # pythonw 启动：没有控制台，只能弹窗
+        try:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(None, msg, "微信只读桥 · 已在运行", 0x40)
+        except Exception:
+            pass
+    raise SystemExit(2)
 
 
 def _demo_messages() -> list[dict]:
@@ -106,7 +134,20 @@ def main() -> None:
                     help="只起 Web 面板，不起采集器（无微信环境预览 / 排障）")
     ap.add_argument("--demo", action="store_true",
                     help="配合 --web-only：注入虚构演示数据（带「演示」标记）预览 UI")
+    ap.add_argument("--allow-multi", action="store_true",
+                    help="跳过单实例检查（仅排障/演示用；两个实例共用水位会互相踩）")
     args = ap.parse_args()
+
+    # 单实例：同机只允许一个。采集器把「读到哪了」记在同一个 state.json 里，
+    # 两个实例会各自推进、互相覆盖，表现为"消息时有时无"，还会重复投递。
+    lock = None if args.allow_multi else si.SingleInstance()
+    if lock is not None:
+        try:
+            lock.acquire({"port": BRIDGE_PORT,
+                          "mode": "web-only" if args.web_only else "all-in-one"})
+            atexit.register(lock.release)
+        except si.AlreadyRunning as e:
+            _refuse_already_running(e.holder)
 
     if args.web_only:
         # web-only 不加载 wechatauto（无需审计钩子），采集相关逻辑全部跳过

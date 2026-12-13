@@ -40,6 +40,33 @@ python run_all.py --web-only --demo  # 无微信环境预览面板（虚构数�
 
 单进程 = uvicorn Web（`127.0.0.1:8765`）+ 只读采集循环，消息进程内直存，数据目录 `bridge/data/`。
 
+**单实例约束**：同机（同用户）只允许一个实例在跑，靠 `~/.wechat-bridge/bridge.lock` 文件锁实现。
+第二个实例启动时直接退出（退出码 2）并打印占用者 PID / 端口 / 启动时间；进程被杀后锁由操作系统自动释放，**不会留下需要手动清的僵尸锁**。原因很实在：两个实例共用同一份 `state.json`（采集水位）和同一批微信快照，各自推进会互相覆盖，表现为「消息时有时无」并重复投递。演示/排障要并存时加 `--allow-multi`。
+
+### 一键启动 / 停止（可选）
+
+```bash
+pythonw launcher.py          # 已在跑 → 弹窗提示「已在运行」，只开面板，不启第二个
+pythonw stop_bridge.py       # 按端口找属主，结束整棵进程树（无窗运行没有黑窗可关）
+pythonw launcher.py --autostart-on    # 开机自启（登录后静默启动，不开浏览器）
+```
+
+`launcher.py` 用 `pythonw` + `DETACHED_PROCESS` 起服务、日志落 `wechatauto_logs/bridge_<时间>.log`；
+失败没有控制台可看，所以会弹窗并附日志尾部。
+
+### 便携包（拷到别的机器，无需装 Python）
+
+```bash
+build_portable.bat           # 产物：dist\wechat-bridge-portable\（约 108MB）
+```
+
+产物内含官方 embeddable Python 3.11.9 + 最小依赖 + 代码，双击 `start.bat` 即起（无黑窗、自动开面板），`stop.bat` 停止，`run.bat` 是带日志窗口的前台模式。拷过去直接能跑，对方不需要装 Python、不需要联网。
+
+- **依赖只下载一次**：首次构建后整套 python 环境会回写到 `vendor\pyenv-<版本>-amd64\`，之后重建命中缓存，全程离线（实测 32 分钟 → 6 秒）。想强制重装依赖就删掉该目录。
+- **产物不带真实数据**：构建时清空 `bridge/data`，并在末尾自检——产物里出现 `messages.json` / `config.json` / 待投队列就 `exit 1`，避免把聊天记录和 familysql 凭据一起分发。
+- **换机注意**：`state.json` 在用户目录（`~/.wechat-bridge/`），拷到新机器是空的，会按 `SEED_ON_FIRST_RUN` 从当前最新开始；同机若已有实例在跑，先停掉——单实例锁会拦住它。
+- `build_portable.bat` 存的是 **GBK(cp936)** 编码，用 UTF-8 编辑器改动会把中文行改坏（cmd 会把行截断后当命令执行）。
+
 ### 模式 B：分离（Docker 可选）
 
 ```bash

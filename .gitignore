@@ -5,3 +5,4 @@ bridge/data/
 collector/state.json
 dist/
 wechatauto_logs/
+vendor/
