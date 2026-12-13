@@ -27,6 +27,8 @@
                        不指定时库按「最近修改的 .db」挑选，运行中读失败还会静默
                        切到另一个账号——两个号的会话会混进同一条投递链路。
                        指定后：启动即校验，运行期被切换则告警并重建，不回退。
+  SEED_ON_FIRST_RUN    无水位会话的种子（默认开）：以「当前最新」为起点，不回灌历史。
+                       0 = 旧行为，从最老的消息逐轮追到最新（白名单为空时=全部聊天）。
 
 WAL 合并修正（默认开）：包里 `_merge_wal()` 会改写 page 1 的「数据库页数」字段，
 而 WCDB 故意不维护该字段（message_0.db 写的是 24，文件实际 7680 页），改了会让
@@ -68,6 +70,9 @@ SESSION_DISCOVERY = os.getenv("SESSION_DISCOVERY", "1").strip().lower() not in (
 WAL_MERGE_FIX = os.getenv("WAL_MERGE_FIX", "1").strip().lower() not in ("0", "false", "off")
 # 账号目录名（留空 = 交给库按最近修改的 .db 自动挑；多账号机器建议显式指定）
 WECHAT_ACCOUNT = os.getenv("WECHAT_ACCOUNT", "").strip()
+# 首轮/新会话的水位种子（默认开）：无水位时以「当前最新」为起点，不回灌历史。
+# 关闭（0）则恢复旧行为：从最老的消息逐轮追到最新，等于把历史全部推出去。
+SEED_ON_FIRST_RUN = os.getenv("SEED_ON_FIRST_RUN", "1").strip().lower() not in ("0", "false", "off")
 # server_id 补丁（默认开）：库查了 server_id 却没放进返回字典，source_id 需要它
 MSG_ROW_FIX = os.getenv("MSG_ROW_FIX", "1").strip().lower() not in ("0", "false", "off")
 
@@ -234,10 +239,17 @@ def build_db():
 # 昵称映射（内存缓存，按 NICK_REFRESH_EVERY 轮刷新，避免每轮重查 contact 库）
 # ---------------------------------------------------------------------------
 _nick_map: dict[str, str] = {}
+# 群成员昵称缓存：_nick_map 只含「有独立会话的人」，群友不在里面，
+# 不现查的话入池的 sender 是空串（分析端无法归属发言人）。
+# 只读 get_nickname，且每个发言人只查一次。
+_sender_nick_cache: dict[str, str] = {}
+_SENDER_NICK_MAX = 5000
 _self_wxid: str = ""
 _account_tag: str = ""            # 账号指纹（wxid 后 4 位），source / source_id 用
 _last_sessions_meta: list[dict[str, Any]] = []  # 上一轮全量会话快照（会话发现用）
 _nick_poll = 0
+# 最近一次成功从桥拉到的白名单：拉取失败时沿用，避免退化成「全部会话」
+_last_good_wl: list[str] | None = None
 
 
 def account_tag(db) -> str:
@@ -254,6 +266,30 @@ def account_tag(db) -> str:
     if wxid:
         _account_tag = wxid[-4:]
     return _account_tag
+
+
+def sender_nick(db, sid: str) -> str:
+    """按发言人 wxid 取昵称：先查会话昵称表，再查联系人库并缓存。
+
+    _nick_map 来自 get_sessions()，只有「有独立会话的人」；群里没单独聊过的
+    成员不在其中，直接取会让入池消息的 sender 变成空串。
+    """
+    if not sid:
+        return ""
+    if sid in _nick_map:
+        return _nick_map[sid]
+    if sid in _sender_nick_cache:
+        return _sender_nick_cache[sid]
+    name = ""
+    try:
+        n = db.get_nickname(sid)
+        if n and n != sid:
+            name = str(n)
+    except Exception:
+        pass  # 查不到就留空，不打断采集
+    if len(_sender_nick_cache) < _SENDER_NICK_MAX:
+        _sender_nick_cache[sid] = name
+    return name
 
 
 def refresh_nick_map(db, sessions: list[dict[str, Any]]) -> None:
@@ -320,6 +356,20 @@ def collect_once(db, state: dict[str, Any], *, full_sweep: bool,
         if not full_sweep and last_time and sess_time.get(user) == last_time:
             continue  # 会话无动静，跳过消息查询
         since = int(seq_map.get(user, 0))
+        if since <= 0 and SEED_ON_FIRST_RUN:
+            # 该会话还没有水位（新部署 / 新勾选的会话）：以「当前最新」为起点，
+            # 不回灌历史。不回灌是隐私要求——白名单为空时那等于把全部聊天推出去。
+            # SEED_ON_FIRST_RUN=0 恢复旧行为（从最老的消息一路追到最新）。
+            try:
+                latest = db.get_messages(user, limit=1)
+                base = int(latest[0].get("sort_seq") or 0) if latest else 0
+                if base:
+                    seq_map[user] = base
+                    since = base
+                    print(f"[info] 会话 {user} 无水位，以当前最新 sort_seq={base} 为起点"
+                          f"（不回灌历史；SEED_ON_FIRST_RUN=0 可关）", flush=True)
+            except Exception as e:
+                print(f"[warn] 会话 {user} 取最新水位失败，退回从 0 开始: {e}", file=sys.stderr)
         try:
             msgs = db.get_new_messages(user, since_seq=since, limit=BATCH_LIMIT)
         except Exception as e:
@@ -334,8 +384,9 @@ def collect_once(db, state: dict[str, Any], *, full_sweep: bool,
                 # 账号维度随消息走：桥据此拼 source / source_id（两个号不互撞）
                 m["account_tag"] = tag
             sid = str(m.get("sender_username", ""))
-            if sid in _nick_map:
-                m["sender_name"] = _nick_map[sid]
+            nm = sender_nick(db, sid) if sid else ""
+            if nm:
+                m["sender_name"] = nm
             out.append(m)
             seq = int(m.get("sort_seq", 0))
             if seq > seq_map.get(user, 0):
@@ -390,6 +441,7 @@ def run_loop(db, state: dict[str, Any], deliver, *,
     poll = 0
     consec_key_fail = 0
     account_mismatch = 0
+    global _last_good_wl
     expected_account = getattr(db, "account", "") or ""
     REBUILD_EVERY = 5
     while True:
@@ -426,7 +478,10 @@ def run_loop(db, state: dict[str, Any], deliver, *,
             if config_fn is not None:
                 try:
                     cfg = config_fn() or {}
-                    wl = cfg.get("whitelist")
+                    raw_wl = cfg.get("whitelist")
+                    if isinstance(raw_wl, list):
+                        wl = [str(x).strip() for x in raw_wl if str(x).strip()]
+                        _last_good_wl = wl
                     # 轮询间隔热重载（面板可调，5-600）；无效值沿用环境变量
                     # 下限 5 秒是安全边界：库有变动时每轮要重建约 30MB 快照，
                     # 再小会与微信自身写盘抢 I/O
@@ -437,7 +492,21 @@ def run_loop(db, state: dict[str, Any], deliver, *,
                     except (TypeError, ValueError):
                         pass
                 except Exception:
-                    wl = None  # 配置拉取失败 → 沿用环境变量白名单，不打断采集
+                    wl = None
+                if wl is None:
+                    # 拉配置失败不能退化成「全部会话」——那等于把没勾选的会话
+                    # 连同历史一起推出去。优先沿用上次成功的白名单。
+                    if _last_good_wl is not None:
+                        wl = _last_good_wl
+                        print(f"[warn] 配置拉取失败，沿用上次白名单（{len(wl)} 项）",
+                              file=sys.stderr)
+                    else:
+                        print("[warn] 配置从未拉到，白名单未知；本轮跳过采集"
+                              "（避免退化成采集全部会话）", file=sys.stderr)
+                        if once:
+                            break
+                        time.sleep(delay)
+                        continue
             # 快照：collect_once 会就地推进水位，推送失败 / dry-run 时整体回滚，
             # 保证「不丢消息」语义——成功才提交，失败下轮重推
             before = copy.deepcopy(state)

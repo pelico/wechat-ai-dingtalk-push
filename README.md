@@ -65,6 +65,7 @@ BRIDGE_TOKEN=$(python -c "import secrets;print(secrets.token_urlsafe(32))") dock
 | `WECHAT_DB_DIR` | 自动探测 | `xwechat_files` 根目录 |
 | `WECHAT_ACCOUNT` | 空（自动） | 账号目录名。**多账号机器必须指定**：不指定时按「最近修改的 .db」挑，读失败还会静默切账号 |
 | `MSG_ROW_FIX` | `1` | 补回 `server_id`（`source_id` 优先用 `srv-` 前缀）；`0` 关闭 |
+| `SEED_ON_FIRST_RUN` | `1` | 无水位的会话以「当前最新」为起点，**不回灌历史**；`0` = 旧行为（从最老的消息追到最新） |
 | `BRIDGE_PERSIST` | `1` | `0` = 聊天记录只留内存，不写 `messages.json`（重启即清空） |
 | `BRIDGE_TOKEN_DISABLE` | 空 | `1` = 关闭「非回环监听时自动生成 token」的保护（知情项） |
 
@@ -72,7 +73,9 @@ BRIDGE_TOKEN=$(python -c "import secrets;print(secrets.token_urlsafe(32))") dock
 
 ## familysql 投递（可选）
 
-面板 **⚙ 设置** 配置（保存即热重载）：会话白名单勾选 + familysql 地址/Token/批量参数。未配置时消息仅入面板缓存。链路：入库 → 投递 → `POST {url}/api/inbox`（Bearer，按 `source_id` 幂等去重）→ 失败落盘 `familysql_queue.jsonl` 自动重投。语音/图片/视频只投占位，不投二进制。
+面板 **⚙ 设置** 配置（保存即热重载）：会话白名单勾选 + familysql 地址/Token/批量参数。未配置时消息仅入面板缓存。链路：入库 → 投递 → `POST {url}/api/inbox`（Bearer，按 `source_id` 幂等去重）→ 失败落盘 `familysql_queue.jsonl`，每 20 秒自动重投（**不等下一条新消息**）。语音/图片/视频只投占位，不投二进制。
+
+面板内部去重按 `server_id` 优先、`local_id` 次之：`sort_seq` 是毫秒时间戳，同一会话同毫秒多条会算出相同的键，会造成「明明收到了、面板少一条」。
 
 默认**收到即投**（`inbox_batch_size=1`），攒批只会把采集延迟再叠一层。与 master 插件同一套契约：
 
@@ -81,6 +84,7 @@ BRIDGE_TOKEN=$(python -c "import secrets;print(secrets.token_urlsafe(32))") dock
 | `source` | `wechat-<号指纹>`（wxid 后 4 位）；无指纹时 `wechat`。**按账号区分，不按程序区分** |
 | `source_id` | `<指纹>-srv-<server_id>` → `<指纹>-local-<shard>-<local_id>` → `<指纹>-hash-<摘要>` |
 | `kind` | `text/voice/image/video/emoji/system/other`（与 master 同一张映射表；文件归 `other`） |
+| `content` | 群消息剥掉 `wxid_xxx:` 前缀；引用/合并转发/链接/文件从 XML 取 `<title>` 与 `<refermsg>`，不投整段 XML |
 | `invalid_ids` | 响应里判无效的条目标 `failed` 且**不重投**，面板可见 |
 
 同一 familysql 接多个号时，每个号一个 `source`；**同一个群只挂一个号**，否则同一条群消息会被两个号各采一份，`is_self` 相反，在分析端分裂成两个发言人。

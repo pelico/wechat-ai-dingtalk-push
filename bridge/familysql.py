@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import os
 import re
@@ -34,6 +35,9 @@ except ImportError:  # pragma: no cover - 面板演示/无网络环境仍可加�
     requests = None
 
 QUEUE_FILENAME = "familysql_queue.jsonl"
+# 无新消息时也定期扫一次落盘队列（秒）。familysql 恢复后靠它自动补投，
+# 不用等下一条消息来触发。
+QUEUE_SCAN_INTERVAL = 20
 CONFIG_FILENAME = "config.json"
 
 # 消息类型名（db.MSG_TYPE_NAMES 中文）→ familysql kind
@@ -52,6 +56,67 @@ _KIND_BY_TYPE = {
     "位置": "other", "名片": "other", "转账": "other", "红包": "other",
 }
 _VOICE_LEN_RE = re.compile(r'voicelength="(\d+)"')
+# 群消息正文前缀：微信把「发言人 wxid:」拼在 content 开头
+_ROOM_PREFIX_RE = re.compile(r"^(wxid_[0-9A-Za-z_\-]{4,}|[0-9A-Za-z_\-]{5,32}):\s*\n")
+_APPMSG_RE = re.compile(r"<(appmsg|msg|refermsg)\b", re.I)
+
+
+def _xml_tag(text: str, tag: str) -> str:
+    """从微信 XML 里取一个字段，兼容 <![CDATA[…]]> 与实体转义。
+
+    不用 XML 解析器：微信的 appmsg 常有未闭合/非标准片段，解析器会整体失败，
+    而这里只需要「取不到就退回原文」，逐字段正则更稳。
+    """
+    m = re.search(rf"<{tag}>(.*?)</{tag}>", text, re.S | re.I)
+    if not m:
+        return ""
+    val = m.group(1)
+    cd = re.match(r"\s*<!\[CDATA\[(.*?)\]\]>\s*$", val, re.S)
+    if cd:
+        val = cd.group(1)
+    else:
+        val = re.sub(r"<!\[CDATA\[|\]\]>", "", val)
+    return html.unescape(val).strip()
+
+
+def _appmsg_text(raw: str, tname: str) -> str:
+    """引用 / 合并转发 / 链接 / 文件 / 小程序 的 XML → 可读正文。
+
+    只投 XML 有两个坏处：正文（引用回复的实际内容）根本不在前 100 字符里，
+    整段 XML 进 text 字段又会让下游把它当文本分析。这里按微信结构取
+    <title> 与 <refermsg>（displayname + content）。
+    """
+    title = _xml_tag(raw, "title")
+    refer = _xml_tag(raw, "refermsg")
+    if refer:
+        who = _xml_tag(refer, "displayname")
+        quoted = _xml_tag(refer, "content")
+        if quoted and _APPMSG_RE.search(quoted):
+            quoted = _xml_tag(quoted, "title") or ""
+        quoted = quoted[:60]
+        tail = f"（引用 {who or '对方'}：{quoted}）" if quoted else (f"（引用 {who}）" if who else "")
+        body = title or quoted
+        return (body + tail).strip() or f"[{tname}]"
+    desc = _xml_tag(raw, "des")
+    if title:
+        # 链接常把真正的说明放 des，标题只是站点名
+        if not desc or desc == title or len(title) >= 12:
+            return title
+        return f"{title}：{desc[:60]}"
+    if desc:
+        return desc
+    # 取不到结构：标明类型并截断，避免整段 XML 进库
+    return f"[{tname}] {re.sub(r'<[^>]+>', '', raw)[:100].strip()}".strip()
+
+
+def _clean_content(raw: str, tname: str, kind: str, chat_key: str) -> str:
+    text = raw or ""
+    if _APPMSG_RE.search(text):
+        text = _appmsg_text(text, tname)
+    # 群聊：剥掉「发言人 wxid:」前缀（私聊不会有，误剥会吃掉正常正文）
+    if chat_key.endswith("@chatroom"):
+        text = _ROOM_PREFIX_RE.sub("", text, count=1)
+    return text
 
 DEFAULTS = {
     "version": 1,
@@ -184,12 +249,12 @@ def build_inbox_item(m: dict[str, Any]) -> dict[str, Any] | None:
 
     tname = str(m.get("type", "")) or "other"
     kind = _KIND_BY_TYPE.get(tname, "other")
-    content = str(m.get("content", "") or "")
+    content = _clean_content(str(m.get("content", "") or ""), tname, kind, chat_key)
     if kind == "text":
-        content = content.strip()
+        content = content.strip() or f"[{tname}]"
     elif kind == "voice":
         # 语音不解析语义，只留时长占位（familysql 侧以后接转写）
-        match = _VOICE_LEN_RE.search(content)
+        match = _VOICE_LEN_RE.search(str(m.get("content", "") or ""))
         if match:
             sec = max(1, round(int(match.group(1)) / 1000))
             content = f"[语音 ~{sec}s]"
@@ -265,6 +330,9 @@ class FamilysqlPusher:
         self._buf: list[tuple[str, dict]] = []       # (msg_key, inbox_item)
         self._buf_since: float | None = None
         self._lock = threading.Lock()
+        # 投递串行锁：与 _lock（只保护 _buf 增删）分开，HTTP 在锁内发，
+        # 保证同一时刻只有一个 drain，避免重复投递与误删
+        self._drain_lock = threading.Lock()
         self._wake = threading.Event()
         self._stop = False
         self.stats = {"delivered": 0, "failed": 0, "dropped": 0, "received": 0,
@@ -296,6 +364,11 @@ class FamilysqlPusher:
     def configured(self) -> bool:
         cfg = self._cfg()
         return bool(cfg["familysql_enabled"] and cfg["familysql_url"])
+
+    def invalidate_cfg(self) -> None:
+        """面板保存配置后立即失效缓存：否则 TTL 内的消息会按旧配置判定为
+        「未启用」而不投递，那批消息不会再补（delivery 标 off）。"""
+        self._cfg_cache = None
 
     def enqueue(self, key: str, item: dict[str, Any]) -> None:
         self.stats["received"] += 1
@@ -375,7 +448,9 @@ class FamilysqlPusher:
         if overflow:
             lines = lines[overflow:]
             self.stats["dropped"] += overflow
-        tmp = p.with_suffix(".tmp")
+        # 临时文件名带进程与线程标识：两个 pusher 共用同一个 data_dir 时
+        # （测试、或误开两个实例）固定名 .tmp 会互相占用，Windows 直接 WinError 32
+        tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
         os.replace(tmp, p)
 
@@ -488,7 +563,7 @@ class FamilysqlPusher:
                 if key and key in done_keys:
                     continue
                 keep.append(ln)
-            tmp = p.with_suffix(".tmp")
+            tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
             tmp.write_text("\n".join(keep) + ("\n" if keep else ""), encoding="utf-8")
             os.replace(tmp, p)
             self.stats["delivered"] += ok_n
@@ -497,19 +572,25 @@ class FamilysqlPusher:
         return {"retried": ok_n, "error": error}
 
     def drain(self) -> dict:
-        """立即投递：先重试磁盘队列，再冲缓冲。/api/flush-now 与 worker 共用。"""
-        if not self.configured():
-            with self._lock:
-                n = len(self._buf)
-            return {"flushed": 0, "retried": 0, "queued": n, "error": "familysql 未配置，仅记录不投递"}
-        if requests is None:
-            return {"flushed": 0, "retried": 0, "queued": 0, "error": "requests 未安装，无法投递"}
-        retry = self._retry_disk_queue()
-        result = self._drain_locked_buffer()
-        result["retried"] = retry["retried"]
-        if retry["error"]:
-            result["error"] = result["error"] or retry["error"]
-        return result
+        """立即投递：先重试磁盘队列，再冲缓冲。/api/flush-now 与 worker 共用。
+
+        必须整体串行：两个线程同时 drain 会各自取到同一批，
+        后完成的一方 `del _buf[:len(batch)]` 删掉的是「当前头部」（已换人），
+        导致重复投递、以及未发送的条目被删除（实测 30 条丢过 10 条）。
+        """
+        with self._drain_lock:
+            if not self.configured():
+                with self._lock:
+                    n = len(self._buf)
+                return {"flushed": 0, "retried": 0, "queued": n, "error": "familysql 未配置，仅记录不投递"}
+            if requests is None:
+                return {"flushed": 0, "retried": 0, "queued": 0, "error": "requests 未安装，无法投递"}
+            retry = self._retry_disk_queue()
+            result = self._drain_locked_buffer()
+            result["retried"] = retry["retried"]
+            if retry["error"]:
+                result["error"] = result["error"] or retry["error"]
+            return result
 
     def flush_now_sync(self) -> dict:
         return self.drain()
@@ -537,6 +618,7 @@ class FamilysqlPusher:
     # ---- 后台 worker ----
 
     def _worker(self) -> None:
+        last_queue_scan = 0.0
         while not self._stop:
             cfg = self._cfg()
             # batch=1 时 enqueue 会直接唤醒，这里用不到等待；仅攒批时才生效
@@ -544,13 +626,17 @@ class FamilysqlPusher:
             with self._lock:
                 due = (self._buf_since is not None
                        and time.time() - self._buf_since >= flush_iv)
-            if due or self._wake.is_set():
+            # 缓冲空时也要定期扫一次磁盘队列：否则 familysql 恢复后，
+            # 落盘的那批要等到「下一条新消息」触发 enqueue 才会重投
+            scan = (time.time() - last_queue_scan >= QUEUE_SCAN_INTERVAL)
+            if due or scan or self._wake.is_set():
                 self._wake.clear()
                 if self.configured():
                     try:
                         self.drain()
                     except Exception as e:  # worker 永不退出
                         self.last_error = str(e)[:200]
+                last_queue_scan = time.time()
             self._wake.wait(timeout=2)
 
     def shutdown(self) -> None:

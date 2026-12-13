@@ -74,7 +74,18 @@ _last_ingest_at: int = 0  # 采集器最近一次成功推送的时间（心跳�
 
 
 def _key(m: dict[str, Any]) -> str:
-    return f"{m.get('shard', '')}:{m.get('user', '')}:{m.get('sort_seq', m.get('local_id'))}"
+    """去重键：服务端 ID 优先（跨账号/跨重装/跨分片唯一）。
+
+    原实现用 `shard:user:sort_seq`，而 sort_seq 是毫秒级时间戳，
+    同一会话同毫秒多条会算出相同的键 → 后到的被静默跳过。
+    """
+    sid = m.get("server_id")
+    if sid:
+        return f"srv:{sid}"
+    lid = m.get("local_id")
+    if lid:
+        return f"{m.get('shard', '')}:{m.get('user', '')}:l{lid}"
+    return f"{m.get('shard', '')}:{m.get('user', '')}:s{m.get('sort_seq', '')}"
 
 
 def _load() -> None:
@@ -486,6 +497,7 @@ def set_config(body: ConfigBody, authorization: str | None = Header(default=None
         merged = fs.save_config(DATA_DIR, {**current, **patch})
     except fs.ConfigError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    fs_pusher.invalidate_cfg()   # 保存即生效，不等 1s 缓存过期
     out = dict(merged)
     out["familysql_token"] = ""
     out["token_set"] = bool(merged["familysql_token"])
