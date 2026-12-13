@@ -110,6 +110,8 @@ rem （familysql 地址 / Token / 白名单）一起打进产物 —— 那等于把聊天记录
 rem 连同凭据分发给别人。产物只带空目录，首次运行自动重建。
 if exist "%DIST%\app\bridge\data" rmdir /s /q "%DIST%\app\bridge\data"
 mkdir "%DIST%\app\bridge\data" 2>nul
+rem 运行日志同样不能带出去（里面有账号 wxid 和会话名）
+if exist "%DIST%\app\wechatauto_logs" rmdir /s /q "%DIST%\app\wechatauto_logs"
 if exist "%DIST%\app\bridge\__pycache__" rmdir /s /q "%DIST%\app\bridge\__pycache__"
 if exist "%DIST%\app\collector\__pycache__" rmdir /s /q "%DIST%\app\collector\__pycache__"
 
@@ -117,6 +119,7 @@ rem 自检：产物里不允许出现任何真实数据文件，出现即构建失败
 if exist "%DIST%\app\bridge\data\messages.json" goto :fail_leak
 if exist "%DIST%\app\bridge\data\config.json"   goto :fail_leak
 if exist "%DIST%\app\bridge\data\familysql_queue.jsonl" goto :fail_leak
+if exist "%DIST%\app\wechatauto_logs" goto :fail_leak
 
 echo [6/6] 生成启动脚本...
 (
