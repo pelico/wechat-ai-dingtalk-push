@@ -231,12 +231,36 @@ _sessions_load()
 import familysql as fs  # noqa: E402
 
 
-def _on_delivery_status(key: str, status: str, detail: str) -> None:
-    """pusher 线程回调：按 key 更新消息投递状态（内存即时生效，落盘由节流线程负责）。"""
+_DELIVERY_RANK = {"failed": 4, "queued": 3, "pending": 2, "ok": 1, "skipped": 0, "off": 0}
+
+
+def _summarize_delivery(targets: dict[str, str]) -> str:
+    """多端状态 → 单个汇总状态（前端 chip 仍读 `delivery.familysql`）。
+
+    优先级 failed > queued > pending > ok：一端失败就要让整条消息看起来不正常，
+    一端还在排队也不能显示成已投递。
+    """
+    if not targets:
+        return "pending"
+    return max(targets.values(), key=lambda s: _DELIVERY_RANK.get(s, 0))
+
+
+def _on_delivery_status(key: str, target: str, status: str, detail: str) -> None:
+    """pusher 线程回调：按 key + 端更新投递状态（内存即时生效，落盘由节流线程负责）。"""
+    label = target or "默认"
     with _lock:
         for m in reversed(_messages):
             if _key(m) == key:
-                m["delivery"] = {"familysql": status, "detail": detail[:200]}
+                d = m.get("delivery") or {}
+                tmap = dict(d.get("targets") or {})
+                tmap[label] = status
+                if status == "ok":
+                    done = [k for k, v in tmap.items() if v == "ok"]
+                    text = "已投递 " + "、".join(done)
+                else:
+                    text = detail
+                m["delivery"] = {"familysql": _summarize_delivery(tmap),
+                                 "detail": text[:200], "targets": tmap}
                 break
     _mark_dirty()
 
@@ -263,25 +287,44 @@ threading.Thread(target=_persist_loop, daemon=True, name="bridge-persist").start
 
 
 def config_public() -> dict[str, Any]:
-    """配置快照（token 打码）：面板展示与采集器读取白名单共用。"""
+    """配置快照（token 打码）：面板展示与采集器读取白名单共用。
+
+    分流里每个端各有一份 token，一并打码并附 `token_set`——
+    前端原样回传空串表示「不修改」，传一个空格表示「清除」。
+    """
     cfg = fs.load_config(DATA_DIR)
     out = dict(cfg)
     out["familysql_token"] = ""
     out["token_set"] = bool(cfg["familysql_token"])
+    routes = []
+    for r in cfg.get("routes") or []:
+        if not isinstance(r, dict):
+            continue
+        r2 = dict(r)
+        r2["token_set"] = bool(r2.get("token"))
+        r2["token"] = ""
+        routes.append(r2)
+    out["routes"] = routes
     return out
 
 
 def _init_delivery(m: dict[str, Any], key: str) -> None:
-    """入库即决定投递路径：已配置 → 入缓冲（pending）；否则仅记录（off）。"""
-    if fs_pusher.configured():
-        item = fs.build_inbox_item(m)
-        if item is None:
-            m["delivery"] = {"familysql": "skipped", "detail": "缺少 user 字段"}
-            return
-        m["delivery"] = {"familysql": "pending", "detail": ""}
-        fs_pusher.enqueue(key, item)
-    else:
+    """入库即决定投递路径：已配置 → 按会话分流入缓冲（pending）；否则仅记录（off）。"""
+    if not fs_pusher.configured():
         m["delivery"] = {"familysql": "off", "detail": "familysql 未配置或未启用"}
+        return
+    item = fs.build_inbox_item(m)
+    if item is None:
+        m["delivery"] = {"familysql": "skipped", "detail": "缺少 user 字段"}
+        return
+    targets = fs_pusher.enqueue(key, item)
+    if not targets:
+        # route_default=drop 且未命中任何分流：消息只进面板，不投递
+        m["delivery"] = {"familysql": "skipped", "detail": "未匹配任何分流（不投递）"}
+        return
+    names = [fs.target_label(t) for t in targets]
+    m["delivery"] = {"familysql": "pending", "detail": "→ " + "、".join(names),
+                     "targets": {n: "pending" for n in names}}
 
 
 class PushBody(BaseModel):
@@ -290,7 +333,7 @@ class PushBody(BaseModel):
 
 
 class ConfigBody(BaseModel):
-    """部分更新：只改显式传入的字段；token 传空字符串 = 清除。"""
+    """部分更新：只改显式传入的字段；token 传空字符串 = 不修改、传单个空格 = 清除。"""
     whitelist: list[str] | None = None
     poll_interval: int | None = None
     familysql_url: str | None = None
@@ -299,6 +342,13 @@ class ConfigBody(BaseModel):
     inbox_batch_size: int | None = None
     inbox_flush_interval: int | None = None
     inbox_queue_max: int | None = None
+    routes: list[dict[str, Any]] | None = None
+    route_default: str | None = None
+
+
+class TestBody(BaseModel):
+    """连接测试目标：name 为空 = 顶层默认端，否则测同名分流。"""
+    name: str | None = None
 
 
 def _check_auth(authorization: str | None) -> None:
@@ -425,6 +475,8 @@ def stats(authorization: str | None = Header(default=None)) -> dict[str, Any]:
         "fs_failed": fs_pusher.stats["failed"],
         "fs_received": fs_pusher.stats["received"],
         "fs_last_error": fs_pusher.last_error[:200],
+        # 分端计数（键是端显示名：「默认」/ 用户起的名字）
+        "fs_by_target": {fs.target_label(t): dict(v) for t, v in fs_pusher.by_target.items()},
         "pending": pending,
     }
 
@@ -475,7 +527,12 @@ def chats(authorization: str | None = Header(default=None)) -> dict[str, Any]:
     for c in items:
         c["whitelisted"] = (not wl) or (c["chat_id"] in wl)
         c["collected"] = c["count"] > 0
-    return {"chats": items, "whitelist": cfg["whitelist"], "filter_all": not wl}
+        # 该会话当前会投往哪些端（面板直接显示「→ 家庭、工作」，不用再算一遍）
+        c["route"] = [fs.target_label(t) for t in fs.route_targets(
+            cfg, {"chat_key": c["chat_id"],
+                  "chat_name": "" if c["name"] == c["chat_id"] else c["name"]})]
+    return {"chats": items, "whitelist": cfg["whitelist"], "filter_all": not wl,
+            "route_default": cfg.get("route_default") or "default"}
 
 
 @app.get("/api/config")
@@ -493,21 +550,34 @@ def set_config(body: ConfigBody, authorization: str | None = Header(default=None
         # GET /api/config 返回打码空串，前端原样回传 "" 表示「不修改」。
         # 真要清除 token：传单个空格（save_config 会 strip 成空字符串）。
         patch["familysql_token"] = current["familysql_token"]
+    if "routes" in patch:
+        # 分流整表替换；单条 token 留空 = 沿用同名旧路由的 token（与顶层同一规则），
+        # 传一个空格 = 清除该端 token。改名会被当成新路由 → 需要重填 token。
+        old = {str(r.get("name")): r for r in current.get("routes") or [] if isinstance(r, dict)}
+        fixed = []
+        for r in patch["routes"] or []:
+            if not isinstance(r, dict):
+                fixed.append(r)
+                continue
+            r = dict(r)
+            tok = str(r.get("token") or "")
+            if not tok.strip() and str(r.get("name") or "") in old:
+                r["token"] = old[str(r.get("name"))].get("token") or ""
+            fixed.append(r)
+        patch["routes"] = fixed
     try:
-        merged = fs.save_config(DATA_DIR, {**current, **patch})
+        fs.save_config(DATA_DIR, {**current, **patch})
     except fs.ConfigError as e:
         raise HTTPException(status_code=400, detail=str(e))
     fs_pusher.invalidate_cfg()   # 保存即生效，不等 1s 缓存过期
-    out = dict(merged)
-    out["familysql_token"] = ""
-    out["token_set"] = bool(merged["familysql_token"])
-    return {"ok": True, "config": out}
+    return {"ok": True, "config": config_public()}
 
 
 @app.post("/api/test-familysql")
-def test_familysql(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+def test_familysql(body: TestBody | None = None,
+                   authorization: str | None = Header(default=None)) -> dict[str, Any]:
     _check_auth(authorization)
-    return fs_pusher.test_connection()
+    return fs_pusher.test_connection((body.name if body else None) or None)
 
 
 @app.post("/api/flush-now")

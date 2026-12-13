@@ -71,6 +71,13 @@
   .tag.collected { background: #e8f7ec; color: #0a7d38; }
   .modal #wlSearch { width: 100%; font-size: 13px; padding: 6px 10px; border: 1px solid #e4e6eb; border-radius: 6px; outline: none; margin-bottom: 6px; }
   .modal #wlSearch:focus { border-color: #1559b3; }
+  .route { border: 1px solid #e4e6eb; border-radius: 8px; padding: 10px 12px; margin: 8px 0; background: #fafbfc; }
+  .route label { margin-top: 6px; }
+  .route select { width: 100%; font-size: 12px; padding: 4px; border: 1px solid #e4e6eb; border-radius: 6px; outline: none; }
+  .route .r-res { margin: 4px 0 0; }
+  .modal .route .row { gap: 8px; }
+  .tag.route-to { background: #eef3fd; color: #1559b3; }
+  .modal select#cfgRouteDefault { font-size: 12px; padding: 3px 6px; border: 1px solid #e4e6eb; border-radius: 6px; }
 </style>
 </head>
 <body>
@@ -122,16 +129,29 @@
     <fieldset>
       <legend>familysql 资料池推送</legend>
       <div class="check"><input type="checkbox" id="cfgFsEnabled"><span>启用推送（未启用/未配置时消息仅入面板缓存，不投递）</span></div>
-      <label>服务地址（如 http://192.168.1.10:18080）</label>
+      <label>默认端服务地址（如 http://192.168.1.10:18080）</label>
       <input type="text" id="cfgFsUrl" placeholder="http://…:18080">
-      <label>Token（APP_TOKEN。留空 = 不修改；输入一个空格 = 清除）</label>
+      <label>默认端 Token（APP_TOKEN。留空 = 不修改；输入一个空格 = 清除）</label>
       <input type="text" id="cfgFsToken" placeholder="留空保持不变">
       <div class="row">
         <div><label>批量大小（条/批）</label><input type="number" id="cfgBatch" min="1" max="200"></div>
         <div><label>最长等待（秒，不足一批延迟入池）</label><input type="number" id="cfgFlushIv" min="0" max="3600"></div>
-        <div><label>磁盘队列上限（条，超出丢最旧）</label><input type="number" id="cfgQueueMax" min="100"></div>
+        <div><label>磁盘队列上限（条/端，超出丢最旧）</label><input type="number" id="cfgQueueMax" min="100"></div>
       </div>
       <div class="hint" id="cfgFsInfo" style="margin:8px 0 0"></div>
+    </fieldset>
+    <fieldset>
+      <legend>会话分流（一个会话可投多个端）</legend>
+      <div class="hint">按会话把消息投到不同分析端。命中哪几条就投哪几个端——想让同一个群同时进「家庭」和「工作」，就在两条分流里都勾上它（手动分配多端）。会话名关键词用于会话改名或还没采集到昵称时兜底。</div>
+      <label>未命中任何分流的会话</label>
+      <select id="cfgRouteDefault">
+        <option value="default">投上面的默认端（不漏消息）</option>
+        <option value="drop">只进面板，不投递</option>
+      </select>
+      <div id="routeList"></div>
+      <div class="actions" style="justify-content:flex-start">
+        <button class="mini" onclick="addRoute()">+ 新增分流</button>
+      </div>
     </fieldset>
     <div class="actions">
       <button onclick="testFamilysql()" title="测试的是已保存的配置；刚改的参数请先保存">测试连接</button>
@@ -338,10 +358,20 @@ function renderStats(s, windowTotal) {
   const fsChip = $('fsChip'), flushBtn = $('flushBtn');
   if (s.fs_configured) {
     fsChip.hidden = false; fsChip.className = 'badge';
-    fsChip.textContent = `familysql 已入池 ${s.fs_delivered || 0}`
+    let text = `familysql 已入池 ${s.fs_delivered || 0}`
       + (s.fs_duplicated ? ` · 重复 ${s.fs_duplicated}` : '')
       + (s.fs_invalid ? ` · 无效 ${s.fs_invalid}` : '')
       + (s.fs_failed ? ` · 失败 ${s.fs_failed}` : '');
+    // 配了分流时补一段分端明细（默认端不显示，免得单端场景变啰嗦）
+    const bt = s.fs_by_target || {};
+    const bk = Object.keys(bt);
+    if (bk.length > 1 || (bk.length === 1 && bk[0] !== '默认')) {
+      text += '（' + bk.map(k => `${k} ${bt[k].delivered || 0}`).join(' · ') + '）';
+      fsChip.title = bk.map(k => `${k}：投递 ${bt[k].delivered || 0}，失败 ${bt[k].failed || 0}，重复 ${bt[k].duplicated || 0}`).join('\n');
+    } else {
+      fsChip.title = '';
+    }
+    fsChip.textContent = text;
   } else {
     fsChip.hidden = false; fsChip.className = 'badge off';
     fsChip.textContent = 'familysql 未配置（仅记录不投递）';
@@ -443,6 +473,7 @@ async function exportData(fmt) {
   URL.revokeObjectURL(a.href);
 }
 // ---------- 设置（白名单 + familysql 推送，与 master 管理台同构） ----------
+let chatsCache = [];
 function toast(msg, ok = true) {
   const t = document.createElement('div');
   t.textContent = msg;
@@ -453,6 +484,7 @@ function toast(msg, ok = true) {
 async function openSettings() {
   try {
     const [ch, cfg] = await Promise.all([api('/api/chats'), api('/api/config')]);
+    chatsCache = ch.chats || [];
     const wlSet = new Set(ch.filter_all ? [] : (ch.whitelist || []));
     const box = $('wlList');
     box.innerHTML = '';
@@ -471,8 +503,11 @@ async function openSettings() {
       }
       const el = document.createElement('label');
       el.className = 'check';
+      // 归属提示：勾了白名单才会采集，采到之后按这里的端投递
+      const rt = (cfg.familysql_enabled && (c.route || []).length)
+        ? `<span class="tag route-to">→ ${esc((c.route || []).join('、'))}</span>` : '';
       el.innerHTML = `<input type="checkbox" value="${esc(c.chat_id)}"${checked ? ' checked' : ''}>` +
-        `<span>${esc(c.name)}</span>${tag}` +
+        `<span>${esc(c.name)}</span>${tag}${rt}` +
         `<span class="cnt">${esc(c.chat_id)}${extra.length ? ' · ' + esc(extra.join(' · ')) : ''}</span>`;
       box.appendChild(el);
     }
@@ -487,6 +522,8 @@ async function openSettings() {
     $('cfgBatch').value = cfg.inbox_batch_size ?? 20;
     $('cfgFlushIv').value = cfg.inbox_flush_interval ?? 30;
     $('cfgQueueMax').value = cfg.inbox_queue_max ?? 5000;
+    $('cfgRouteDefault').value = cfg.route_default || 'default';
+    renderRoutes(cfg.routes || []);
     $('cfgFsInfo').textContent = (cfg.token_set ? 'token 已配置。' : 'token 未配置。') +
       '测试连接验证的是已保存的配置；刚改的参数请先保存。';
     $('testResult').textContent = '';
@@ -501,7 +538,81 @@ function wlFilter() {
   });
 }
 function wlAll(v) { document.querySelectorAll('#wlList input').forEach(el => el.checked = v); }
+
+// ---------- 会话分流（一个会话可投多个端） ----------
+function routeRow(r) {
+  const el = document.createElement('div');
+  el.className = 'route';
+  const sel = new Set(r.chats || []);
+  const opts = (chatsCache || []).map(c =>
+    `<option value="${esc(c.chat_id)}"${sel.has(c.chat_id) ? ' selected' : ''}>` +
+    `${esc(c.name)}${c.name === c.chat_id ? '' : '（' + esc(c.chat_id) + '）'}</option>`).join('');
+  el.innerHTML = `
+    <div class="row">
+      <div><label>名称（唯一，如 家庭 / 工作）</label><input type="text" class="r-name" maxlength="32" value="${esc(r.name || '')}" placeholder="家庭"></div>
+      <div><label>服务地址</label><input type="text" class="r-url" value="${esc(r.url || '')}" placeholder="http://…:18080"></div>
+    </div>
+    <div class="row">
+      <div><label>Token（留空 = 不修改；一个空格 = 清除）</label><input type="text" class="r-token" value="" placeholder="${r.token_set ? '已设置' : '未设置'}"></div>
+      <div><label>会话名关键词（逗号分隔，可空）</label><input type="text" class="r-kw" value="${esc((r.keywords || []).join(','))}" placeholder="家,爸,妈"></div>
+    </div>
+    <label>匹配会话（按住 Ctrl 点选多个）</label>
+    <select class="r-chats" multiple size="4">${opts}</select>
+    <div class="actions" style="justify-content:flex-start;align-items:center;margin-top:6px">
+      <label class="check" style="margin:0"><input type="checkbox" class="r-en"${r.enabled === false ? '' : ' checked'}><span>启用</span></label>
+      <button class="mini" onclick="testRoute(this)">测试连接</button>
+      <button class="mini" onclick="this.closest('.route').remove()">删除</button>
+    </div>
+    <div class="hint r-res"></div>`;
+  return el;
+}
+function renderRoutes(list) {
+  const box = $('routeList');
+  box.innerHTML = '';
+  for (const r of list) box.appendChild(routeRow(r));
+}
+function addRoute() {
+  $('routeList').appendChild(routeRow({ name: '', chats: [], keywords: [], url: '', enabled: true }));
+}
+function collectRoutes() {
+  return [...document.querySelectorAll('#routeList .route')].map(el => {
+    const tk = el.querySelector('.r-token').value;
+    const r = {
+      name: el.querySelector('.r-name').value.trim(),
+      url: el.querySelector('.r-url').value.trim(),
+      enabled: el.querySelector('.r-en').checked,
+      chats: [...el.querySelector('.r-chats').selectedOptions].map(o => o.value),
+      keywords: el.querySelector('.r-kw').value.split(',').map(s => s.trim()).filter(Boolean),
+    };
+    if (tk === ' ') r.token = ' ';             // 显式清除该端 token
+    else if (tk.trim()) r.token = tk.trim();   // 改 token
+    else r.token = '';                          // 留空 = 沿用同名旧 token
+    return r;
+  });
+}
+async function testRoute(btn) {
+  const row = btn.closest('.route');
+  const name = row.querySelector('.r-name').value.trim();
+  const out = row.querySelector('.r-res');
+  if (!name) { out.textContent = '❌ 先填名称'; return; }
+  out.textContent = '测试中…（测的是已保存的配置）';
+  try {
+    const r = await api('/api/test-familysql', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name }),
+    });
+    out.textContent = (r.ok ? '✅ ' : '❌ ') + r.detail;
+  } catch (e) { out.textContent = '❌ ' + e.message; }
+}
 async function saveSettings() {
+  const routes = collectRoutes();
+  const names = new Set();
+  for (const r of routes) {
+    if (!r.name) { toast('每个分流都要填名称', false); return; }
+    if (r.name === '默认') { toast('「默认」是保留名，请换一个', false); return; }
+    if (names.has(r.name)) { toast('分流名称重复：' + r.name, false); return; }
+    names.add(r.name);
+  }
   const body = {
     whitelist: [...document.querySelectorAll('#wlList input:checked')].map(el => el.value),
     poll_interval: parseInt($('cfgPoll').value, 10) || 30,
@@ -510,6 +621,8 @@ async function saveSettings() {
     inbox_batch_size: parseInt($('cfgBatch').value, 10) || 20,
     inbox_flush_interval: parseInt($('cfgFlushIv').value, 10) || 0,
     inbox_queue_max: parseInt($('cfgQueueMax').value, 10) || 5000,
+    routes,
+    route_default: $('cfgRouteDefault').value,
   };
   const tk = $('cfgFsToken').value;
   if (tk === ' ') body.familysql_token = ' ';       // 显式清除

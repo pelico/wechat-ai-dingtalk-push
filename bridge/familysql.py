@@ -13,6 +13,13 @@
 - kind 分类：text/voice/system/image/video/emoji/other；语音只留时长占位
   映射表与 master 保持一致（新增类型两边同步改，否则同一条消息在两端归不同类）
 
+多端分流（`routes`）：同一份消息可按会话投往不同分析端。
+- 一条消息的目标端由 `route_targets()` 在**入队时**判定并固化，之后改配置不影响在途消息；
+- 命中几条路由就投几个端（手动分配的「多端」= 同一 chat_key 出现在多条路由里），
+  每个端各自攒批、各自失败重试、各自计队列上限——一端挂掉不拖累另一端；
+- 未命中任何路由时由 `route_default` 决定：`default` 投顶层 familysql_url（默认），`drop` 不投；
+- `routes` 为空数组时完全走单端老路径，行为与改造前一致。
+
 配置持久化：{BRIDGE_DATA_DIR}/config.json（原子写）。面板 /api/config 保存即
 热重载；初始默认值来自环境变量（COLLECT_CHATS / FAMILYSQL_URL / FAMILYSQL_TOKEN）。
 """
@@ -129,8 +136,17 @@ DEFAULTS = {
     # 提高 batch 只会在采集延迟之上再叠一层等待，面板会显示投递滞后。
     "inbox_batch_size": 1,
     "inbox_flush_interval": 3,  # 仅 batch>1 时生效；不足一批时最多等 N 秒
-    "inbox_queue_max": 5000,
+    "inbox_queue_max": 5000,    # **每个端**的上限（多端时总量 = 端数 × 该值）
+    # 多端分流：每条 {"name","chats","keywords","url","token","enabled"}
+    # chats 是 chat_key 精确匹配（wxid_xxx / xxx@chatroom / filehelper），
+    # keywords 是对 chat_name 的包含匹配（会话改名/未采集到昵称时兜底）。
+    "routes": [],
+    # 未命中任何路由：default = 投顶层 familysql_url；drop = 只进面板不投递
+    "route_default": "default",
 }
+
+# 默认端（顶层 familysql_url）在队列与状态里的标识：空字符串，显示名「默认」
+DEFAULT_TARGET = ""
 
 
 def config_path(data_dir: str | Path) -> Path:
@@ -141,23 +157,111 @@ def queue_path(data_dir: str | Path) -> Path:
     return Path(data_dir) / QUEUE_FILENAME
 
 
-def queue_entry(line: str) -> tuple[str | None, dict | None]:
-    """解析队列一行 → (key, item)；坏行返回 (None, None)。
+def queue_entry(line: str) -> tuple[str | None, dict | None, str]:
+    """解析队列一行 → (key, item, target)；坏行返回 (None, None, "")。
 
-    兼容两种格式：
-      - 本端 `{"v":1,"key":...,"item":{...}}`
+    兼容三种格式：
+      - 本端 v2 `{"v":2,"key":..,"t":"家庭","item":{...}}`（`t` 缺省 = 默认端）
+      - 本端 v1 `{"v":1,"key":..,"item":{...}}`（升级前落盘，无端信息）
       - master 的裸 item 行（`{source/source_id/...}`，无 key/item 包装）
     """
     try:
         obj = json.loads(line)
     except ValueError:
-        return None, None
+        return None, None, ""
     if not isinstance(obj, dict):
-        return None, None
+        return None, None, ""
     if isinstance(obj.get("item"), dict):
         item = obj["item"]
-        return str(obj.get("key") or item.get("source_id") or ""), item
-    return str(obj.get("source_id") or ""), obj
+        return (str(obj.get("key") or item.get("source_id") or ""), item,
+                str(obj.get("t") or DEFAULT_TARGET))
+    return str(obj.get("source_id") or ""), obj, DEFAULT_TARGET
+
+
+def target_label(target: str) -> str:
+    """端标识 → 人能看懂的显示名（日志 / 面板 / 投递状态）。"""
+    return target or "默认"
+
+
+def route_targets(cfg: dict[str, Any], item: dict[str, Any]) -> list[str]:
+    """该消息要投的端列表（入队时判定一次，之后固化在队列条目里）。
+
+    先按 `chats` 精确命中，再按 `keywords` 匹配 `chat_name` 兜底；
+    命中几条路由就投几个端——这就是「手动分配多端」：想在两个分析端都看到某个群，
+    就在两条路由里都挂上该 chat_key，不需要额外的 fanout 开关。
+
+    全部未命中时：`route_default=default` → 投顶层端（返回 `[""]`）；`drop` → 空列表。
+    """
+    chat_key = str(item.get("chat_key") or "")
+    chat_name = str(item.get("chat_name") or "")
+    out: list[str] = []
+    for r in cfg.get("routes") or []:
+        if not isinstance(r, dict) or not r.get("enabled", True):
+            continue
+        name = str(r.get("name") or "")
+        # 没有地址的端投不出去，视同停用（面板允许先填名字再补地址）
+        if not name or not str(r.get("url") or "").strip() or name in out:
+            continue
+        hit = chat_key in (r.get("chats") or [])
+        if not hit and chat_name:
+            hit = any(k and k in chat_name for k in (r.get("keywords") or []))
+        if hit:
+            out.append(name)
+    if out:
+        return out
+    if (str(cfg.get("route_default") or "default") == "default"
+            and str(cfg.get("familysql_url") or "").strip()):
+        return [DEFAULT_TARGET]
+    return []
+
+
+def endpoint(cfg: dict[str, Any], target: str) -> tuple[str, str]:
+    """端标识 → (url, token)。
+
+    路由被删除/改名后，在途队列里的 target 会查不到：此时回退到顶层默认端，
+    宁可投错端也不要静默丢（`_save_to_queue`/`_retry_disk_queue` 已按端隔离，
+    回退只影响这一条的目标地址）。
+    """
+    url = str(cfg.get("familysql_url") or "").strip().rstrip("/")
+    token = str(cfg.get("familysql_token") or "")
+    if not target:
+        return url, token
+    for r in cfg.get("routes") or []:
+        if isinstance(r, dict) and str(r.get("name") or "") == target:
+            return str(r.get("url") or "").strip().rstrip("/"), str(r.get("token") or "")
+    return url, token
+
+
+def has_route(cfg: dict[str, Any], target: str) -> bool:
+    """target 是否仍是一条有效路由（用于「回退默认端」时给面板一条明确提示）。"""
+    if not target:
+        return True
+    return any(isinstance(r, dict) and str(r.get("name") or "") == target
+               for r in cfg.get("routes") or [])
+
+
+def _trim_queue(lines: list[str], cap: int, stats: dict[str, Any] | None = None) -> list[str]:
+    """按端裁剪队列：每个 target 各自保留最新 cap 条，坏行单独一组最多 200 条。
+
+    不能用全局 cap：一个端长期不可达会把它自己的队列撑满，然后开始吃掉
+    其他端待投的行——那等于「工作端挂掉，家庭端的消息被丢」。
+    """
+    groups: dict[str, list[str]] = {}
+    for ln in lines:
+        _key, item, target = queue_entry(ln)
+        g = "__bad__" if item is None else target
+        groups.setdefault(g, []).append(ln)
+    out: list[str] = []
+    dropped = 0
+    for g, ls in groups.items():
+        limit = 200 if g == "__bad__" else cap
+        if len(ls) > limit:
+            dropped += len(ls) - limit
+            ls = ls[-limit:]
+        out.extend(ls)
+    if stats is not None and dropped:
+        stats["dropped"] = stats.get("dropped", 0) + dropped
+    return out
 
 
 class ConfigError(ValueError):
@@ -227,12 +331,65 @@ def save_config(data_dir: str | Path, cfg: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(wl, list) or any(not isinstance(x, str) or len(x) > 64 for x in wl):
         raise ConfigError("whitelist 必须是 username 字符串数组")
     merged["whitelist"] = [x for x in wl if x.strip()]
+    merged["routes"] = _validate_routes(merged.get("routes"))
+    rd = str(merged.get("route_default") or "default").strip()
+    if rd not in ("default", "drop"):
+        raise ConfigError("route_default 取值 default（未命中投默认端）/ drop（不投）")
+    merged["route_default"] = rd
     p = config_path(data_dir)
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp")
+    # 临时名带进程/线程标识：两个保存请求并发时固定 .tmp 会互相占用（Windows WinError 32）
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(tmp, p)
     return merged
+
+
+def _validate_routes(raw: Any) -> list[dict[str, Any]]:
+    """校验并规整 `routes`（面板整表保存，逐条把关）。
+
+    名称同时是配置键、队列里的端标识、投递状态的显示名，因此必须唯一非空，
+    且不能占用保留名「默认」（指顶层 familysql_url 那个端）。
+    """
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ConfigError("routes 必须是数组")
+    if len(raw) > 20:
+        raise ConfigError("routes 最多 20 条")
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for r in raw:
+        if not isinstance(r, dict):
+            raise ConfigError("routes 每项必须是对象")
+        name = str(r.get("name") or "").strip()
+        if not name:
+            raise ConfigError("分流名称不能为空")
+        if len(name) > 32:
+            raise ConfigError(f"分流名称最长 32 字：{name[:12]}…")
+        if name == "默认":
+            raise ConfigError("「默认」是保留名（指顶层服务地址），请换一个")
+        if name in seen:
+            raise ConfigError(f"分流名称重复：{name}")
+        seen.add(name)
+        url = str(r.get("url") or "").strip().rstrip("/")
+        if url and not (url.startswith("http://") or url.startswith("https://")):
+            raise ConfigError(f"分流「{name}」的地址必须以 http:// 或 https:// 开头")
+        chats = r.get("chats") or []
+        if not isinstance(chats, list) or any(not isinstance(x, str) for x in chats):
+            raise ConfigError(f"分流「{name}」的会话列表必须是字符串数组")
+        chats = [x.strip() for x in chats if x.strip()]
+        if len(chats) > 200:
+            raise ConfigError(f"分流「{name}」最多 200 个会话")
+        kws = r.get("keywords") or []
+        if not isinstance(kws, list) or any(not isinstance(x, str) for x in kws):
+            raise ConfigError(f"分流「{name}」的关键词必须是字符串数组")
+        kws = [x.strip() for x in kws if x.strip()][:20]
+        out.append({"name": name, "chats": chats, "keywords": kws, "url": url,
+                    "token": str(r.get("token") or "").strip(),
+                    "enabled": bool(r.get("enabled", True))})
+    return out
+
 
 
 def build_inbox_item(m: dict[str, Any]) -> dict[str, Any] | None:
@@ -317,18 +474,23 @@ def build_inbox_item(m: dict[str, Any]) -> dict[str, Any] | None:
 
 
 class FamilysqlPusher:
-    """缓冲 → 批量 POST → 失败落盘 jsonl → 自动重试。
+    """缓冲 → 按端批量 POST → 失败落盘 jsonl → 自动重试。
 
     线程模型：后台 worker 每秒检查「达到批量大小 / 超过最长等待 / flush 事件」；
     /api/flush-now 直接在请求线程同步 drain（对齐 master flush_now_sync）。
-    on_status(key, status, detail) 由桥回调更新消息投递状态并持久化。
+    on_status(key, target, status, detail) 由桥回调更新消息的**分端**投递状态。
+
+    多端：缓冲按 target 分桶，每桶独立取批/投递/落盘/裁剪，互不阻塞。
     """
 
-    def __init__(self, data_dir: str | Path, on_status: Callable[[str, str, str], None]):
+    def __init__(self, data_dir: str | Path,
+                 on_status: Callable[[str, str, str, str], None]):
         self.data_dir = Path(data_dir)
         self._on_status = on_status
-        self._buf: list[tuple[str, dict]] = []       # (msg_key, inbox_item)
-        self._buf_since: float | None = None
+        # 按端分桶：{target: [(msg_key, inbox_item)]}。分桶而不是单个大 list，
+        # 是为了让一端不可达时只有它自己的桶堆积，其他端照常投递。
+        self._buf: dict[str, list[tuple[str, dict]]] = {}
+        self._buf_since: dict[str, float] = {}
         self._lock = threading.Lock()
         # 投递串行锁：与 _lock（只保护 _buf 增删）分开，HTTP 在锁内发，
         # 保证同一时刻只有一个 drain，避免重复投递与误删
@@ -337,6 +499,8 @@ class FamilysqlPusher:
         self._stop = False
         self.stats = {"delivered": 0, "failed": 0, "dropped": 0, "received": 0,
                       "duplicated": 0, "invalid": 0, "bad_lines": 0}
+        # 分端计数：{target: {delivered/failed/duplicated/queued}}，面板与排查用
+        self.by_target: dict[str, dict[str, int]] = {}
         self.last_error = ""
         # queue_rows 缓存：(mtime_ns, size) → 行数。面板每 5 秒查一次，
         # 队列文件通常不存在或没变化，没必要每次把整个 jsonl 读进内存数一遍。
@@ -361,29 +525,57 @@ class FamilysqlPusher:
         self._cfg_cache = (now, cfg)
         return cfg
 
+    def _bt(self, target: str) -> dict[str, int]:
+        """分端计数器（懒创建）。"""
+        d = self.by_target.get(target)
+        if d is None:
+            d = {"delivered": 0, "failed": 0, "duplicated": 0, "queued": 0}
+            self.by_target[target] = d
+        return d
+
     def configured(self) -> bool:
+        """有任何一个端可投即为已配置：顶层默认端，或任一启用的分流。"""
         cfg = self._cfg()
-        return bool(cfg["familysql_enabled"] and cfg["familysql_url"])
+        if not cfg["familysql_enabled"]:
+            return False
+        if str(cfg["familysql_url"] or "").strip():
+            return True
+        return any(isinstance(r, dict) and r.get("enabled", True)
+                   and str(r.get("url") or "").strip()
+                   for r in cfg.get("routes") or [])
 
     def invalidate_cfg(self) -> None:
         """面板保存配置后立即失效缓存：否则 TTL 内的消息会按旧配置判定为
         「未启用」而不投递，那批消息不会再补（delivery 标 off）。"""
         self._cfg_cache = None
 
-    def enqueue(self, key: str, item: dict[str, Any]) -> None:
+    def targets_for(self, item: dict[str, Any]) -> list[str]:
+        """该消息的目标端（也供 /api/chats 展示归属，避免面板自己再算一遍）。"""
+        return route_targets(self._cfg(), item)
+
+    def enqueue(self, key: str, item: dict[str, Any]) -> list[str]:
+        """按会话分流入桶，返回目标端列表（空 = 未匹配任何端，不投递）。"""
         self.stats["received"] += 1
-        with self._lock:
-            self._buf.append((key, item))
-            if self._buf_since is None:
-                self._buf_since = time.time()
-            n = len(self._buf)
         cfg = self._cfg()
-        if n >= int(cfg["inbox_batch_size"]):
+        targets = route_targets(cfg, item)
+        if not targets:
+            return []
+        need = max(1, int(cfg["inbox_batch_size"]))
+        wake = False
+        with self._lock:
+            for t in targets:
+                bucket = self._buf.setdefault(t, [])
+                bucket.append((key, item))
+                self._buf_since.setdefault(t, time.time())
+                if len(bucket) >= need:
+                    wake = True
+        if wake:
             self._wake.set()
+        return targets
 
     def buffer_size(self) -> int:
         with self._lock:
-            return len(self._buf)
+            return sum(len(b) for b in self._buf.values())
 
     def queue_rows(self) -> int:
         """磁盘队列待重投条数。按 (mtime, size) 缓存：未变化不重读文件。
@@ -417,21 +609,23 @@ class FamilysqlPusher:
 
     # ---- 投递 ----
 
-    def _headers(self) -> dict[str, str]:
-        cfg = self._cfg()
-        token = str(cfg["familysql_token"] or "")
+    def _headers(self, target: str = DEFAULT_TARGET) -> dict[str, str]:
+        _url, token = endpoint(self._cfg(), target)
         return {"Authorization": f"Bearer {token}"} if token else {}
 
-    def _post_batch(self, items: list[dict]) -> dict:
+    def _post_batch(self, items: list[dict], target: str = DEFAULT_TARGET) -> dict:
         cfg = self._cfg()
-        url = str(cfg["familysql_url"]).strip().rstrip("/")
+        url, _token = endpoint(cfg, target)
+        if not url:
+            # 兜底：路由被删且顶层也没地址，宁可报错落盘也不要 POST 到 "/api/inbox"
+            raise RuntimeError(f"端「{target_label(target)}」没有配置地址")
         resp = requests.post(f"{url}/api/inbox", json=items,
-                             headers=self._headers(), timeout=15)
+                             headers=self._headers(target), timeout=15)
         resp.raise_for_status()
         return resp.json() or {}
 
-    def _save_to_queue(self, buf: list[tuple[str, dict]]) -> None:
-        """投递失败：追加磁盘队列（jsonl 一行一条），容量上限丢最旧。"""
+    def _save_to_queue(self, target: str, buf: list[tuple[str, dict]]) -> None:
+        """投递失败：按端追加磁盘队列（jsonl 一行一条），**每端各自**丢最旧。"""
         cfg = self._cfg()
         cap = int(cfg["inbox_queue_max"])
         p = queue_path(self.data_dir)
@@ -443,66 +637,101 @@ class FamilysqlPusher:
             except OSError:
                 lines = []
         for key, item in buf:
-            lines.append(json.dumps({"v": 1, "key": key, "item": item}, ensure_ascii=False))
-        overflow = max(0, len(lines) - cap)
-        if overflow:
-            lines = lines[overflow:]
-            self.stats["dropped"] += overflow
+            lines.append(json.dumps({"v": 2, "key": key, "t": target, "item": item},
+                                    ensure_ascii=False))
+        lines = _trim_queue(lines, cap, self.stats)
         # 临时文件名带进程与线程标识：两个 pusher 共用同一个 data_dir 时
         # （测试、或误开两个实例）固定名 .tmp 会互相占用，Windows 直接 WinError 32
         tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
         os.replace(tmp, p)
 
+    def _drop_from_bucket(self, target: str, batch: list[tuple[str, dict]]) -> None:
+        """从该端的桶里摘掉已处理条目（按 key 精确摘，不能用切片下标）。"""
+        keys = {k for k, _ in batch}
+        with self._lock:
+            b = self._buf.get(target)
+            if not b:
+                return
+            b[:] = [x for x in b if x[0] not in keys]
+            if not b:
+                self._buf.pop(target, None)
+                self._buf_since.pop(target, None)
+
     def _drain_locked_buffer(self) -> dict:
-        """取一整批缓冲投递；成功 ok，失败落盘 queued。返回摘要。"""
+        """逐端取批投递；成功 ok，失败落盘 queued。返回摘要。
+
+        端与端互不影响：某一端抛错只 `break` 它自己的循环，
+        其余端照常投完——否则一个分析端挂掉会把所有端一起堵住。
+        """
         cfg = self._cfg()
         batch_size = max(1, int(cfg["inbox_batch_size"]))
         flushed = queued = 0
-        error = ""
-        while True:
-            with self._lock:
-                batch = self._buf[:batch_size]
-            if not batch:
-                break
-            try:
-                res = self._post_batch([item for _, item in batch])
-            except Exception as e:
-                error = str(e)[:200]
-                self.last_error = error
-                self._save_to_queue(batch)
-                with self._lock:
-                    del self._buf[:len(batch)]
-                for key, _ in batch:
-                    self._on_status(key, "queued", f"投递失败落盘: {error}")
-                self.stats["failed"] += len(batch)
-                queued += len(batch)
-                break  # 连续失败立即停止，等下次重试（避免雪崩）
-            with self._lock:
-                del self._buf[:len(batch)]
-            # familysql 会回传 invalid_ids：这些条目永久无效（时间戳解析不了、
-            # kind 不认识…），重试没有意义。必须如实标失败——否则面板显示
-            # 「已投递」而实际没入库，等于静默丢消息。
-            invalid = set(res.get("invalid_ids") or [])
-            bad = 0
-            for key, item in batch:
-                if item.get("source_id") in invalid:
-                    bad += 1
-                    self._on_status(key, "failed", "familysql 判为无效条目（不重试）")
-                else:
-                    self._on_status(key, "ok", "已投递 familysql")
-            self.stats["invalid"] += bad
-            # delivered 只算真正入池的条数（对齐 master：duplicated 单列，不混进成功）
-            if "received" in res or "duplicated" in res:
-                self.stats["delivered"] += int(res.get("received") or 0)
-                self.stats["duplicated"] += int(res.get("duplicated") or 0)
-            else:
-                self.stats["delivered"] += len(batch) - bad
-            flushed += len(batch) - bad
+        errors: list[str] = []
         with self._lock:
-            if not self._buf:
-                self._buf_since = None
-        return {"flushed": flushed, "queued": queued, "error": error}
+            targets = list(self._buf.keys())
+        for target in targets:
+            while True:
+                with self._lock:
+                    batch = (self._buf.get(target) or [])[:batch_size]
+                if not batch:
+                    with self._lock:
+                        if not self._buf.get(target):
+                            self._buf.pop(target, None)
+                            self._buf_since.pop(target, None)
+                    break
+                label = target_label(target)
+                try:
+                    res = self._post_batch([item for _, item in batch], target)
+                except Exception as e:
+                    error = str(e)[:200]
+                    self.last_error = f"[{label}] {error}"
+                    # 失败时把**该端整个桶**落盘，而不是只落这一批：
+                    # 反正是「失败即停该端」，留在内存里的那几条等不到下次 drain，
+                    # 进程一退出就丢了；落盘后重投顺序也不变。
+                    with self._lock:
+                        pending = list(self._buf.get(target) or [])
+                    self._save_to_queue(target, pending)
+                    self._drop_from_bucket(target, pending)
+                    for key, _ in pending:
+                        self._on_status(key, target, "queued",
+                                        f"投递失败落盘（{label}）: {error}")
+                    self.stats["failed"] += len(pending)
+                    bt = self._bt(target)
+                    bt["failed"] += len(pending)
+                    bt["queued"] += len(pending)
+                    queued += len(pending)
+                    errors.append(f"{label}: {error}")
+                    break  # 只停该端，其他端继续
+                self._drop_from_bucket(target, batch)
+                # familysql 会回传 invalid_ids：这些条目永久无效（时间戳解析不了、
+                # kind 不认识…），重试没有意义。必须如实标失败——否则面板显示
+                # 「已投递」而实际没入库，等于静默丢消息。
+                invalid = set(res.get("invalid_ids") or [])
+                bad = 0
+                for key, item in batch:
+                    if item.get("source_id") in invalid:
+                        bad += 1
+                        self._on_status(key, target, "failed",
+                                        f"已判为无效条目（{label}，不重试）")
+                    else:
+                        self._on_status(key, target, "ok", f"已投递 {label}")
+                self.stats["invalid"] += bad
+                # delivered 只算真正入池的条数（对齐 master：duplicated 单列，不混进成功）
+                if "received" in res or "duplicated" in res:
+                    got = int(res.get("received") or 0)
+                    dup = int(res.get("duplicated") or 0)
+                else:
+                    got, dup = len(batch) - bad, 0
+                self.stats["delivered"] += got
+                self.stats["duplicated"] += dup
+                bt = self._bt(target)
+                bt["delivered"] += got
+                bt["duplicated"] += dup
+                if bad:
+                    bt["failed"] += bad
+                flushed += len(batch) - bad
+        return {"flushed": flushed, "queued": queued, "error": "; ".join(errors)[:200]}
 
     def _retry_disk_queue(self) -> dict:
         """磁盘队列重投：按 key 摘除已处理的行（成功的 + 判无效的），失败与坏行保留。
@@ -521,68 +750,84 @@ class FamilysqlPusher:
             return {"retried": 0, "error": ""}
         cfg = self._cfg()
         batch_size = max(1, int(cfg["inbox_batch_size"])) * 4
-        entries: list[tuple[str, dict]] = []
+        entries: list[tuple[str, dict, str]] = []
         bad_lines = 0
         for ln in lines:
-            key, item = queue_entry(ln)
+            key, item, target = queue_entry(ln)
             if item is None:
                 bad_lines += 1      # 坏行原样保留，不投递也不删（留给人工）
                 continue
-            entries.append((key or "", item))
+            entries.append((key or "", item, target))
         self.stats["bad_lines"] = bad_lines
         ok_n = 0
-        error = ""
-        done_keys: set[str] = set()   # 成功 + 判无效，都算「已处理」
-        for i in range(0, len(entries), batch_size):
-            batch = entries[i:i + batch_size]
-            if not batch:
-                continue
-            try:
-                res = self._post_batch([it for _, it in batch])
-            except Exception as e:
-                error = str(e)[:200]
-                for key, _ in batch:
-                    self._on_status(key, "queued", f"重投失败: {error}")
-                break
-            invalid = set(res.get("invalid_ids") or [])
-            for key, item in batch:
-                if item.get("source_id") in invalid:
-                    # 永久无效：必须摘除，否则每轮都重投同一批、永远失败
-                    self.stats["invalid"] += 1
-                    self._on_status(key, "failed", "familysql 判为无效条目（不重试）")
-                else:
-                    ok_n += 1
-                    self._on_status(key, "ok", "落盘队列重投成功")
-                if key:
-                    done_keys.add(key)
-            self.stats["duplicated"] += int(res.get("duplicated") or 0)
-        if done_keys:
+        errors: list[str] = []
+        # 已处理 = 成功 + 判无效。键必须是 (端, key)：同一条消息 fanout 到两个端时
+        # key 相同、只是 `t` 不同，单用 key 会把另一端的待投行一起删掉。
+        done: set[tuple[str, str]] = set()
+        groups: dict[str, list[tuple[str, dict, str]]] = {}
+        for e in entries:
+            groups.setdefault(e[2], []).append(e)
+        for target, items in groups.items():
+            label = target_label(target)
+            if not has_route(cfg, target):
+                # 路由被删/改名：回退默认端（endpoint 已兜底），但要在状态里说清楚
+                label += "（原路由已不存在，改投默认端）"
+            for i in range(0, len(items), batch_size):
+                batch = items[i:i + batch_size]
+                if not batch:
+                    continue
+                try:
+                    res = self._post_batch([it for _, it, _ in batch], target)
+                except Exception as e:
+                    error = str(e)[:200]
+                    self.last_error = f"[{label}] {error}"
+                    for key, _, _t in batch:
+                        self._on_status(key, target, "queued", f"重投失败（{label}）: {error}")
+                    errors.append(f"{label}: {error}")
+                    break   # 只停该端
+                invalid = set(res.get("invalid_ids") or [])
+                for key, item, _t in batch:
+                    if item.get("source_id") in invalid:
+                        # 永久无效：必须摘除，否则每轮都重投同一批、永远失败
+                        self.stats["invalid"] += 1
+                        self._bt(target)["failed"] += 1
+                        self._on_status(key, target, "failed",
+                                        f"已判为无效条目（{label}，不重试）")
+                    else:
+                        ok_n += 1
+                        self._bt(target)["delivered"] += 1
+                        self._on_status(key, target, "ok", f"落盘队列重投成功（{label}）")
+                    if key:
+                        done.add((target, key))
+                dup = int(res.get("duplicated") or 0)
+                self.stats["duplicated"] += dup
+                self._bt(target)["duplicated"] += dup
+        if done:
             keep: list[str] = []
             for ln in lines:
-                key, item = queue_entry(ln)
-                if key and key in done_keys:
+                key, item, target = queue_entry(ln)
+                if key and (target, key) in done:
                     continue
                 keep.append(ln)
             tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
             tmp.write_text("\n".join(keep) + ("\n" if keep else ""), encoding="utf-8")
             os.replace(tmp, p)
             self.stats["delivered"] += ok_n
-        if error:
-            self.last_error = error
-        return {"retried": ok_n, "error": error}
+        return {"retried": ok_n, "error": "; ".join(errors)[:200]}
 
     def drain(self) -> dict:
         """立即投递：先重试磁盘队列，再冲缓冲。/api/flush-now 与 worker 共用。
 
         必须整体串行：两个线程同时 drain 会各自取到同一批，
-        后完成的一方 `del _buf[:len(batch)]` 删掉的是「当前头部」（已换人），
+        后完成的一方删除的是「当前头部」（已换人），
         导致重复投递、以及未发送的条目被删除（实测 30 条丢过 10 条）。
         """
         with self._drain_lock:
             if not self.configured():
                 with self._lock:
                     n = len(self._buf)
-                return {"flushed": 0, "retried": 0, "queued": n, "error": "familysql 未配置，仅记录不投递"}
+                return {"flushed": 0, "retried": 0, "queued": n,
+                        "error": "familysql 未配置，仅记录不投递"}
             if requests is None:
                 return {"flushed": 0, "retried": 0, "queued": 0, "error": "requests 未安装，无法投递"}
             retry = self._retry_disk_queue()
@@ -595,25 +840,31 @@ class FamilysqlPusher:
     def flush_now_sync(self) -> dict:
         return self.drain()
 
-    def test_connection(self) -> dict[str, Any]:
-        """管理台连接测试：GET /api/metadata（对齐 master test_familysql）。"""
+    def test_connection(self, target: str | None = None) -> dict[str, Any]:
+        """管理台连接测试：GET /api/metadata（对齐 master test_familysql）。
+
+        target 为空 → 测顶层默认端；否则测同名分流端。
+        """
         cfg = self._cfg()
-        url = str(cfg["familysql_url"] or "").strip().rstrip("/")
+        target = target or DEFAULT_TARGET
+        url, token = endpoint(cfg, target)
+        label = target_label(target)
         if not url:
-            return {"ok": False, "detail": "未配置 URL"}
+            return {"ok": False, "detail": f"「{label}」未配置地址"}
         if requests is None:
             return {"ok": False, "detail": "requests 未安装"}
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
         try:
-            resp = requests.get(f"{url}/api/metadata", headers=self._headers(), timeout=10)
+            resp = requests.get(f"{url}/api/metadata", headers=headers, timeout=10)
             if resp.status_code == 200:
                 data = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
                 people = data.get("people") if isinstance(data, dict) else None
                 n = len(people) if isinstance(people, list) else "?"
-                return {"ok": True, "detail": f"ok（连接成功，人物数 {n}）"}
-            detail = f"HTTP {resp.status_code}" + ("（401 = token 不对）" if resp.status_code == 401 else "")
+                return {"ok": True, "detail": f"「{label}」ok（连接成功，人物数 {n}）"}
+            detail = f"「{label}」HTTP {resp.status_code}" + ("（401 = token 不对）" if resp.status_code == 401 else "")
             return {"ok": False, "detail": detail}
         except Exception as e:
-            return {"ok": False, "detail": f"连接失败: {e}"}
+            return {"ok": False, "detail": f"「{label}」连接失败: {e}"}
 
     # ---- 后台 worker ----
 
@@ -623,12 +874,12 @@ class FamilysqlPusher:
             cfg = self._cfg()
             # batch=1 时 enqueue 会直接唤醒，这里用不到等待；仅攒批时才生效
             flush_iv = max(1, int(cfg["inbox_flush_interval"]) or 3)
+            now = time.time()
             with self._lock:
-                due = (self._buf_since is not None
-                       and time.time() - self._buf_since >= flush_iv)
+                due = any(now - t >= flush_iv for t in self._buf_since.values())
             # 缓冲空时也要定期扫一次磁盘队列：否则 familysql 恢复后，
             # 落盘的那批要等到「下一条新消息」触发 enqueue 才会重投
-            scan = (time.time() - last_queue_scan >= QUEUE_SCAN_INTERVAL)
+            scan = (now - last_queue_scan >= QUEUE_SCAN_INTERVAL)
             if due or scan or self._wake.is_set():
                 self._wake.clear()
                 if self.configured():
