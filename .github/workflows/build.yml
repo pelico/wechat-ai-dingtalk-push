@@ -27,6 +27,20 @@ jobs:
             echo "[patch] applied arm64-sqlcipher.patch"
           fi
 
+      # 纯读模式开关：WECHAT_AI_WINDOW_INIT=0 靠这个补丁生效。
+      # 之前只有 build.sh 打，CI 产物没打 → 拉镜像部署的人设了开关也无效，
+      # 窗口截图循环照旧跑。这里补上，且失败即中断（不能静默产出缺补丁的镜像）。
+      - name: Apply window-init gate patch
+        run: |
+          if grep -q "WECHAT_AI_WINDOW_INIT" upstream/src/wechat_ai_bot/bot.py; then
+            echo "[patch] upstream 已包含 WECHAT_AI_WINDOW_INIT，跳过"
+          else
+            git -C upstream apply ../patches/window-init-gate.patch \
+              || git -C upstream apply --3way ../patches/window-init-gate.patch \
+              || { echo "[guard] window-init-gate 补丁应用失败（上游已变更），拒绝产出缺补丁的镜像"; exit 1; }
+            echo "[patch] applied window-init-gate.patch"
+          fi
+
       - uses: docker/setup-buildx-action@v3
 
       - name: Login to GHCR

@@ -154,13 +154,15 @@ class PluginWebUI:
             # 没提交的字段（priority / enabled / ui_port）重置成默认值。
             current = self.plugin.get_validated_plugin_config().model_dump()
             merged = {**current, **{k: v for k, v in body.items() if k in current}}
-            # token 语义：空串 = 前端没改（GET 已打码）；单个空格 = 显式清除
-            tok = body.get("familysql_token")
-            if isinstance(tok, str):
-                if tok == " ":
-                    merged["familysql_token"] = ""
-                elif tok.strip() == "":
-                    merged["familysql_token"] = current["familysql_token"]
+            # token 语义：空串 = 前端没改（GET 已打码）；explicit 标记或单个空格 = 清除。
+            # 前端表单会 trim，所以「填空格清除」靠不住，这里以 familysql_token_clear 为准。
+            if body.get("familysql_token_clear"):
+                merged["familysql_token"] = ""
+            else:
+                tok = body.get("familysql_token")
+                if isinstance(tok, str):
+                    if tok == " " or tok.strip() == "":
+                        merged["familysql_token"] = current["familysql_token"]
             for list_field in ("chat_allowlist",):
                 value = merged.get(list_field)
                 if isinstance(value, str):
@@ -196,6 +198,14 @@ class PluginWebUI:
             body = {}
         url = str(body.get("familysql_url") or "").strip()
         token = str(body.get("familysql_token") or "").strip()
+        # 表单里的 token 是打码后的空串（GET /api/config 不回显），这里回退到已保存值，
+        # 否则「测试连接」永远拿空 token 去连 → 误报 401
+        if not token or not url:
+            saved = self.plugin.get_validated_plugin_config()
+            if not token:
+                token = (saved.familysql_token or "").strip()
+            if not url:
+                url = (saved.familysql_url or "").strip()
         if not url:
             return web.json_response({"error": "未配置 URL"}, status=400)
         headers = {"Authorization": f"Bearer {token}"} if token else {}
@@ -275,7 +285,8 @@ button.ghost{background:none;border:1px solid var(--line);color:var(--fg);border
     <div class="hint" style="margin:0 0 8px">桥只回答"发了什么"。分段、归纳、事实入库、AI 分析与钉钉推送全部由 familysql 完成。</div>
     <div class="row">
       <div><label>URL（留空=只记录不投递，例 http://host.docker.internal:18080）</label><input type="text" id="familysql_url" placeholder="http://host.docker.internal:18080"></div>
-      <div><label>APP_TOKEN（familysql 未设鉴权可留空）</label><input type="password" id="familysql_token"></div>
+      <div><label>APP_TOKEN（familysql 未设鉴权可留空）</label><input type="password" id="familysql_token">
+        <button class="ghost" style="margin-top:6px" onclick="clearToken()">清除已保存的 Token</button></div>
     </div>
     <div class="row">
       <div><label>批量大小（缓冲满 N 条即投递）</label><input type="number" id="inbox_batch_size"></div>
@@ -319,7 +330,7 @@ function esc(s){return (s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>'
 async function loadCfg(){try{const c=await api('/api/config');
 $('#chat_allowlist').value=(c.chat_allowlist||[]).join(', ');
 $('#familysql_url').value=c.familysql_url||'';$('#familysql_token').value=c.familysql_token||'';
-$('#familysql_token').placeholder=c.token_set?'已设置（留空 = 不修改；填单个空格 = 清除）':'未设置（留空 = 不修改）';
+$('#familysql_token').placeholder=c.token_set?'已设置（留空 = 不修改；要清除请点下面的按钮）':'未设置（留空 = 不修改）';
 $('#inbox_batch_size').value=c.inbox_batch_size==null?20:c.inbox_batch_size;
 $('#inbox_flush_interval').value=c.inbox_flush_interval==null?30:c.inbox_flush_interval;
 $('#inbox_queue_path').value=c.inbox_queue_path||'/config/inbox_queue.jsonl';
@@ -332,6 +343,9 @@ cur.add(id);el.value=[...cur].join(', ')}
 async function testFS(){const r=$('#fs-result');r.textContent='测试中…';
 try{const cfg={};['familysql_url','familysql_token'].forEach(k=>cfg[k]=$('#'+k).value.trim());
 const resp=await api('/api/test-familysql',{method:'POST',body:JSON.stringify(cfg)});r.textContent=resp.result||resp.error||JSON.stringify(resp)}catch(e){r.textContent='失败: '+e}}
+async function clearToken(){if(!confirm('确认清除已保存的 familysql Token？清除后需重新填写才能投递'))return;
+try{await api('/api/config',{method:'POST',body:JSON.stringify({familysql_token_clear:true})});
+toast('Token 已清除');loadCfg()}catch(e){toast(e.message,false)}}
 async function saveCfg(){const body={
 chat_allowlist:$('#chat_allowlist').value,
 familysql_url:$('#familysql_url').value.trim(),familysql_token:$('#familysql_token').value.trim(),
