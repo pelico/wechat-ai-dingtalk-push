@@ -106,46 +106,27 @@ plugins:
   dingtalk-push-plugin:
     enabled: true
     priority: 1500
-    # ==== 过滤 ====
-    include_chatrooms: false
-    min_text_length: 2
-    # ---- 智能降噪 ----
-    # 闲聊跳过：问候/语气词/纯表情只记上下文，不分析不推送；trivial_extra 为额外正则（整条 fullmatch）
-    skip_trivial: true
-    trivial_extra: []
-    # 聚合模式：smart=自适应聚合（静默快速出批次，对方连珠炮时顺延观察至硬顶后整批分析）
-    #          fixed=固定静默窗（每条新消息重置计时） off=每条立即分析
-    aggregation_mode: smart
-    aggregation_min_wait: 8
-    aggregation_max_wait: 90
     # 管理台端口（宿主机访问 http://localhost:8200，token 用 WECHAT_AI_MCP_TOKEN）
     # 修改后需重启容器
     ui_port: 8200
     # 会话白名单：群ID/对话ID/显示名均可；留空 = 不过滤
     # 登录后管理台设置页会列出实际收到过消息的会话，点选自动填入
     chat_allowlist: []
-    # ---- 角色绑定（分析触发用）----
-    # role_b_name 设置后仅 B 发言触发；multi_roles 多方名册（如 [妻子, 孩子]）；与 B 二选一
-    role_a_name: ""
-    role_b_name: ""
-    multi_roles: []
-    # ---- familysql 集成（AI 分析与钉钉推送出口统一在 familysql）----
+    # ---- familysql 集成（全部智能都在 familysql 侧，插件只做中转）----
     # url 例：http://host.docker.internal:18080（familysql 跑在本机另一容器时）
-    # 分析时事实库背景由 familysql 自动三通道召回（近因/主题/冲突），插件不传 facts
-    # 自动投递的事实候选 status=raw，需在 familysql 审核入库；severity_self 永不自动填写
+    # 留空 = 只记录不投递；投递失败落盘队列，恢复后自动补投
     familysql_url: ""
+    # familysql 的 APP_TOKEN；未设鉴权可留空
     familysql_token: ""
-    familysql_auto_archive: false
-    # ---- 归档降噪（事实库防污染，双轨制）----
-    # 分析轨（建议）：聚合批次 → live_reply → 分级推送，只负责"趁你没回给建议"
-    # 归档轨（入库）：所有消息含你的回复进对话段缓冲，双方停顿 archive_silence 秒（互聊中不切分）
-    #   或段长到 archive_max_length 硬顶才结算 → 整段按时间顺序合并 1 条候选，零 LLM 消耗
-    # archive_min_messages 语义 = 段落总消息数（含我的回复）；"一问一答"即满足默认阈值 2
-    # archive_allowlist 留空 = 跟随推送白名单
-    archive_allowlist: []
-    archive_min_messages: 2
-    archive_silence: 60
-    archive_max_length: 600
+    # 攒批与落盘：batch=1 表示收到即投（本插件是纯中转，攒批只会增加延迟）
+    inbox_batch_size: 1
+    inbox_flush_interval: 3
+    inbox_queue_path: /config/inbox_queue.jsonl
+    inbox_queue_max: 5000
+    # 说明：过滤/降噪/聚合/角色绑定/归档（include_chatrooms、min_text_length、
+    # skip_trivial、aggregation_*、role_*、multi_roles、familysql_auto_archive、
+    # archive_* 等）已随「纯桥」改造移除——分段、归纳、分级推送全部在 familysql。
+    # 旧配置里若还留着这些键，插件不会读取（静默失效），可直接删除。
 
 openai:
   api_key: ""

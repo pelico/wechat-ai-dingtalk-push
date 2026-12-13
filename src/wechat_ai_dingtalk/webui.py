@@ -137,18 +137,35 @@ class PluginWebUI:
     async def _get_config(self, request):
         if err := self._guard(request):
             return err
-        return web.json_response(self.plugin.get_validated_plugin_config().model_dump())
+        cfg = self.plugin.get_validated_plugin_config()
+        out = cfg.model_dump()
+        # token 不下发浏览器：管理台已按需放开到局域网，明文回显没必要。
+        # 只回「是否已设置」，保存时空串 = 不修改（与 win 侧同口径）。
+        out["familysql_token"] = ""
+        out["token_set"] = bool((cfg.familysql_token or "").strip())
+        return web.json_response(out)
 
     async def _set_config(self, request):
         if err := self._guard(request):
             return err
         try:
             body = await request.json()
+            # 先合并当前配置再校验：前端只提交部分字段，直接 type(**body) 会把
+            # 没提交的字段（priority / enabled / ui_port）重置成默认值。
+            current = self.plugin.get_validated_plugin_config().model_dump()
+            merged = {**current, **{k: v for k, v in body.items() if k in current}}
+            # token 语义：空串 = 前端没改（GET 已打码）；单个空格 = 显式清除
+            tok = body.get("familysql_token")
+            if isinstance(tok, str):
+                if tok == " ":
+                    merged["familysql_token"] = ""
+                elif tok.strip() == "":
+                    merged["familysql_token"] = current["familysql_token"]
             for list_field in ("chat_allowlist",):
-                value = body.get(list_field)
+                value = merged.get(list_field)
                 if isinstance(value, str):
-                    body[list_field] = [s.strip() for s in value.split(",") if s.strip()]
-            validated = type(self.plugin.get_validated_plugin_config())(**body)
+                    merged[list_field] = [s.strip() for s in value.split(",") if s.strip()]
+            validated = type(self.plugin.get_validated_plugin_config())(**merged)
         except Exception as e:
             return web.json_response({"error": f"配置校验失败: {e}"}, status=400)
         try:
@@ -158,7 +175,10 @@ class PluginWebUI:
         except Exception as e:
             return web.json_response({"error": f"保存失败: {e}"}, status=500)
         self.logger.info("配置已通过管理台更新并热重载")
-        return web.json_response({"ok": True, "config": validated.model_dump()})
+        out = validated.model_dump()
+        out["familysql_token"] = ""
+        out["token_set"] = bool((validated.familysql_token or "").strip())
+        return web.json_response({"ok": True, "config": out})
 
     async def _flush_now(self, request):
         if err := self._guard(request):
@@ -299,6 +319,7 @@ function esc(s){return (s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>'
 async function loadCfg(){try{const c=await api('/api/config');
 $('#chat_allowlist').value=(c.chat_allowlist||[]).join(', ');
 $('#familysql_url').value=c.familysql_url||'';$('#familysql_token').value=c.familysql_token||'';
+$('#familysql_token').placeholder=c.token_set?'已设置（留空 = 不修改；填单个空格 = 清除）':'未设置（留空 = 不修改）';
 $('#inbox_batch_size').value=c.inbox_batch_size==null?20:c.inbox_batch_size;
 $('#inbox_flush_interval').value=c.inbox_flush_interval==null?30:c.inbox_flush_interval;
 $('#inbox_queue_path').value=c.inbox_queue_path||'/config/inbox_queue.jsonl';
