@@ -65,6 +65,9 @@ build_portable.bat           # 产物：dist\wechat-bridge-portable\（约 108MB
 - **依赖只下载一次**：首次构建后整套 python 环境会回写到 `vendor\pyenv-<版本>-amd64\`，之后重建命中缓存，全程离线（实测 32 分钟 → 6 秒）。想强制重装依赖就删掉该目录。
 - **产物不带真实数据**：构建时清空 `bridge/data`，并在末尾自检——产物里出现 `messages.json` / `config.json` / 待投队列就 `exit 1`，避免把聊天记录和 familysql 凭据一起分发。
 - **换机注意**：`state.json` 在用户目录（`~/.wechat-bridge/`），拷到新机器是空的，会按 `SEED_ON_FIRST_RUN` 从当前最新开始；同机若已有实例在跑，先停掉——单实例锁会拦住它。
+- **多账号机器**：用记事本打开 `app\account.txt`，填一行要采集的账号目录名（见下文「多账号与切换保护」）。
+- **首次 dry-run 看不到真实消息是正常的**：水位为空时以「当前最新」为起点（不回灌历史），`run-dry.bat` 通常只打 `[pass]` 与各会话的起点行。真实消息要 `start.bat` 常驻后新发一条验证。
+- 用过之后这个目录就是敏感数据：`app\bridge\data\messages.json` 是明文聊天记录、`config.json` 含 familysql Token、`wechatauto_logs` 含账号与会话名。不要再把跑过的包压缩发给别人。
 - `build_portable.bat` 存的是 **GBK(cp936)** 编码，用 UTF-8 编辑器改动会把中文行改坏（cmd 会把行截断后当命令执行）。
 
 ### 模式 B：分离（Docker 可选）
@@ -90,7 +93,7 @@ BRIDGE_TOKEN=$(python -c "import secrets;print(secrets.token_urlsafe(32))") dock
 | `BATCH_LIMIT` | `200` | 单会话单批上限 |
 | `FULL_SWEEP_EVERY` / `NICK_REFRESH_EVERY` | `30` / `30` | 全量扫描兜底 / 昵称刷新周期 |
 | `WECHAT_DB_DIR` | 自动探测 | `xwechat_files` 根目录 |
-| `WECHAT_ACCOUNT` | 空（自动） | 账号目录名。**多账号机器必须指定**：不指定时按「最近修改的 .db」挑，读失败还会静默切账号 |
+| `WECHAT_ACCOUNT` | 空（自动） | 账号目录名。**多账号机器必须指定**（也可写在 `run_all.py` 同目录的 `account.txt`）：不指定时按「最近修改的 .db」挑，读失败还会静默切账号 |
 | `MSG_ROW_FIX` | `1` | 补回 `server_id`（`source_id` 优先用 `srv-` 前缀）；`0` 关闭 |
 | `SEED_ON_FIRST_RUN` | `1` | 无水位的会话以「当前最新」为起点，**不回灌历史**（种子当场落盘，只种一次；`0` = 旧行为，从最老的消息追到最新） |
 | `BRIDGE_PERSIST` | `1` | `0` = 聊天记录只留内存，不写 `messages.json`（重启即清空） |
@@ -142,6 +145,12 @@ BRIDGE_TOKEN=$(python -c "import secrets;print(secrets.token_urlsafe(32))") dock
 ```bash
 WECHAT_ACCOUNT=wxid_xxxx_124a python run_all.py   # 固定账号，启动即校验
 ```
+
+便携包 / 双击 `start.bat` 没地方设环境变量：在 `run_all.py` 同目录（便携包里是 `app\account.txt`）新建 `account.txt`，写一行账号目录名即可，效果相同（环境变量优先）。构建只带全注释的模板，**不会**把仓库里填过的真实账号名打进产物。
+
+不指定时：只有一个账号目录 → 自动选择可靠；有多个 → 日志打 `[warn] 本机有 N 个账号目录…已自动选中 X`。**两个号都有密钥缓存时，挑错了也读得通**（读的是另一个号的旧库），表现为一直在跑、心跳正常，却永远收不到当前登录号的消息——所以多账号机器必须固定。
+
+水位文件（`~/.wechat-bridge/state.json`）带账号标记：换号登录后自动清空并以「当前最新」重新起算，不会把上一个号在相同会话（文件传输助手、共同联系人）上的起点套到新号上。
 
 指定后：启动时账号不符直接退出；运行期被库切换则打印 `[error]`、跳过本轮采集并尝试重建，连续 30 次仍不恢复就停止（宁可停，不串号）。
 

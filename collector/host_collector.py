@@ -27,6 +27,9 @@
                        不指定时库按「最近修改的 .db」挑选，运行中读失败还会静默
                        切到另一个账号——两个号的会话会混进同一条投递链路。
                        指定后：启动即校验，运行期被切换则告警并重建，不回退。
+                       一体化模式（run_all.py）也可在其同目录放 account.txt，
+                       一行账号目录名（# 开头为注释），效果相同；环境变量优先。
+                       水位文件带账号标记：换号后自动清空重种，不会把上一个号的起点套到新号上。
   SEED_ON_FIRST_RUN    无水位会话的种子（默认开）：以「当前最新」为起点，不回灌历史。
                        0 = 旧行为，从最老的消息逐轮追到最新（白名单为空时=全部聊天）。
 
@@ -234,6 +237,17 @@ def build_db():
             f"请确认 {WECHAT_ACCOUNT} 目录下有 db_storage，且该账号已登录。"
         )
     print(f"[info] 采集账号: {actual}" + ("（WECHAT_ACCOUNT 指定）" if WECHAT_ACCOUNT else "（自动选择）"))
+    if not WECHAT_ACCOUNT:
+        # 没固定账号：把本机的账号目录列出来。只有一个时自动选择是可靠的；有多个时
+        # 「挑错了也读得通」（两个号都有密钥缓存时尤其如此），必须让人看一眼选中的是谁。
+        try:
+            others = [os.path.basename(p) for p in db_mod._find_account_dirs(db.db_dir)]
+        except Exception:
+            others = []
+        if len(others) > 1:
+            print(f"[warn] 本机有 {len(others)} 个账号目录且未指定账号，已自动选中 {actual}。"
+                  f"若不是要采集的号：在 run_all.py 同目录新建 account.txt，"
+                  f"写入账号目录名后重启。全部账号目录：{'、'.join(others)}", flush=True)
     return db
 
 
@@ -446,6 +460,16 @@ def run_loop(db, state: dict[str, Any], deliver, *,
     account_mismatch = 0
     global _last_good_wl
     expected_account = getattr(db, "account", "") or ""
+    if expected_account:
+        # 水位按账号隔离。state.json 在用户目录、与账号无关：换号登录后，上一个号留下的
+        # 水位会按会话 ID（文件传输助手、两个号共同的联系人…）直接套到新号上——这些会话
+        # 的起点不是为本号算的。标记不是当前账号就清空重种（SEED_ON_FIRST_RUN：以当前最新
+        # 为起点，不回灌历史）。升级前写的旧水位没有标记，同样重种一次。
+        if state.get("_account") != expected_account:
+            print(f"[info] 水位文件不属于当前账号（{state.get('_account') or '无标记'} → "
+                  f"{expected_account}），已清空并以当前最新为起点重新种水位", flush=True)
+            state.clear()
+        state["_account"] = expected_account
     REBUILD_EVERY = 5
     while True:
         poll += 1

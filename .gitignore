@@ -6,3 +6,6 @@ collector/state.json
 dist/
 wechatauto_logs/
 vendor/
+
+# 本机真实账号目录名（含 wxid），只存在本机，不入库
+account.txt

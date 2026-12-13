@@ -102,6 +102,9 @@ copy /y single_instance.py "%DIST%\app\" >nul
 copy /y launcher.py    "%DIST%\app\" >nul
 copy /y stop_bridge.py "%DIST%\app\" >nul
 copy /y README.md  "%DIST%\app\" >nul
+rem 账号固定文件只带模板（全是注释行）。仓库根目录若填过真实 account.txt 也绝不复制：
+rem 那里面是本机真实账号目录名（含 wxid）。用户在产物的 app\account.txt 里自己填。
+copy /y account.txt.example "%DIST%\app\account.txt" >nul
 if exist docs xcopy /e /i /y docs "%DIST%\docs" >nul
 
 rem 数据目录必须清空：xcopy 会把本机的 messages.json（真实聊天记录）、
@@ -172,9 +175,11 @@ echo ============================================================
 echo  构建完成: %CD%\%DIST%
 echo.
 echo  首次使用（务必按 docs\真机验证纪律-小号先行.md 执行）:
-echo    1. 确认微信已登录, 双击 run-dry.bat 单次试跑
-echo       通过标准: 两行 [pass] + 打印真实消息 + 无 [error]
-echo    2. 观察点 1（30 分钟账号无异常）后, 双击 start.bat 后台常驻
+echo    1. 确认微信已登录, 双击 run-dry.bat 单次试跑（不推送、不写水位）
+echo       通过标准: 有 [pass] 行 + [info] 采集账号 是你要的号 + 无 [error]
+echo       首次运行以「当前最新」为起点, 显示「无新消息」属正常
+echo    2. 登录过多个号: 用记事本打开 app\account.txt 填入账号目录名（必填）
+echo    3. 观察点 1（30 分钟账号无异常）后, 双击 start.bat 后台常驻
 echo       （自动打开面板，无黑窗；已在运行时会提示而不重复启动）
 echo       面板: http://127.0.0.1:8765    停止: 双击 stop.bat
 echo       run.bat 是带日志窗口的前台模式，排障时用
@@ -183,7 +188,7 @@ echo  依赖缓存: %PYENV%
 echo    已存在则跳过联网（本次若为下载安装，已自动回写）
 echo    想强制重装依赖: 删掉该目录后重跑本脚本
 echo  构建来源: %GITREV%%GITDIRTY%   (版本戳见 %DIST%\BUILD.txt)
-echo  自检: python 内已装 wechatauto-replica==1.3.0.3 --no-deps
+echo  自检: python 内已装 wechatauto-replica==1.3.0.3 --no-deps; 产物不含真实数据/账号名
 echo  更新: 微信升级后重跑本脚本即可重建
 echo ============================================================
 pause

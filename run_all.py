@@ -18,6 +18,9 @@
 已有实例在跑时，新的启动会直接退出（码 2）并说明占用者 PID；进程被杀后锁由
 操作系统自动释放，不会留"僵尸锁"。`--allow-multi` 可跳过（仅演示/排障）。
 
+账号固定：多账号机器在本文件同目录放 `account.txt`（一行账号目录名），
+或设环境变量 WECHAT_ACCOUNT；都不设则按「最近修改的 .db」自动挑（会告警）。
+
 环境变量与分离模式共用（BRIDGE_TOKEN / POLL_INTERVAL / COLLECT_CHATS 等，
 见 README）。桥监听地址固定 127.0.0.1:8765（BRIDGE_HOST / BRIDGE_PORT 可覆盖）。
 """
@@ -37,6 +40,36 @@ ROOT = Path(__file__).resolve().parent
 # 于是同目录的 single_instance.py 会 ModuleNotFoundError。
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "collector"))
+
+def _account_from_file(path: Path) -> str:
+    """account.txt → 账号目录名；没有有效行返回空串。
+
+    第一条非空、非 # 注释的行就是账号目录名。记事本可能存成「UTF-8（带 BOM）」或
+    「Unicode」（UTF-16），按 BOM 识别；都不带就按 UTF-8 读。读不出来返回空串，
+    交给自动选择（build_db 会对多账号机器告警）。
+    """
+    try:
+        raw = path.read_bytes()
+        txt = (raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff")
+               else raw.decode("utf-8-sig", errors="replace"))
+        for ln in txt.splitlines():
+            ln = ln.strip()
+            if ln and not ln.startswith("#"):
+                return ln
+    except (OSError, ValueError):
+        pass
+    return ""
+
+
+# 账号固定：便携包/双击启动没有地方设环境变量，允许在脚本同目录放 account.txt。
+# 一行账号目录名（xwechat_files\ 下的文件夹名），# 开头为注释；环境变量优先。
+# 多账号机器不固定的后果：库按「最近修改的 .db」自动挑，两个号都有密钥缓存时
+# 挑错了也读得通——表现为一直在跑、却永远收不到当前登录号的消息。
+# 必须在 import host_collector 之前设置（它在导入时读取该环境变量）。
+if not os.getenv("WECHAT_ACCOUNT", "").strip():
+    _pinned = _account_from_file(ROOT / "account.txt")
+    if _pinned:
+        os.environ["WECHAT_ACCOUNT"] = _pinned
 
 import host_collector as hc  # noqa: E402
 import single_instance as si  # noqa: E402

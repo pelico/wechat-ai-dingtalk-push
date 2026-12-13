@@ -132,8 +132,8 @@
     <fieldset>
       <legend>familysql 资料池推送</legend>
       <div class="check"><input type="checkbox" id="cfgFsEnabled"><span>启用推送（未启用/未配置时消息仅入面板缓存，不投递）</span></div>
-      <label>默认端服务地址（如 http://192.168.1.10:18080）</label>
-      <input type="text" id="cfgFsUrl" placeholder="http://…:18080">
+      <label>默认端服务地址（http:// 或 https://；隧道域名不用带端口，如 https://fs.example.com）</label>
+      <input type="text" id="cfgFsUrl" placeholder="http://192.168.1.10:18080 或 https://fs.example.com">
       <label>默认端 Token（APP_TOKEN。留空 = 不修改；输入一个空格 = 清除）</label>
       <input type="text" id="cfgFsToken" placeholder="留空保持不变">
       <div class="row">
@@ -624,7 +624,7 @@ function routeRow(r) {
   el.innerHTML = `
     <div class="row">
       <div><label>名称（唯一，如 家庭 / 工作）</label><input type="text" class="r-name" maxlength="32" value="${esc(r.name || '')}" placeholder="家庭"></div>
-      <div><label>服务地址</label><input type="text" class="r-url" value="${esc(r.url || '')}" placeholder="http://…:18080"></div>
+      <div><label>服务地址</label><input type="text" class="r-url" value="${esc(r.url || '')}" placeholder="http://…:18080 或 https://fs.example.com"></div>
     </div>
     <div class="row">
       <div><label>Token（留空 = 不修改；一个空格 = 清除）</label><input type="text" class="r-token" value="" placeholder="${r.token_set ? '已设置' : '未设置'}"></div>
