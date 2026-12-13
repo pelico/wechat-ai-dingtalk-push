@@ -78,6 +78,20 @@ copy /y run_all.py "%DIST%\app\" >nul
 copy /y README.md  "%DIST%\app\" >nul
 if exist docs xcopy /e /i /y docs "%DIST%\docs" >nul
 
+rem 数据目录必须清空：xcopy 会把本机的 messages.json（真实聊天记录）、
+rem sessions.json、familysql_queue.jsonl（待投消息）以及 config.json
+rem （familysql 地址 / Token / 白名单）一起打进产物 —— 那等于把聊天记录
+rem 连同凭据分发给别人。产物只带空目录，首次运行自动重建。
+if exist "%DIST%\app\bridge\data" rmdir /s /q "%DIST%\app\bridge\data"
+mkdir "%DIST%\app\bridge\data" 2>nul
+if exist "%DIST%\app\bridge\__pycache__" rmdir /s /q "%DIST%\app\bridge\__pycache__"
+if exist "%DIST%\app\collector\__pycache__" rmdir /s /q "%DIST%\app\collector\__pycache__"
+
+rem 自检：产物里不允许出现任何真实数据文件，出现即构建失败
+if exist "%DIST%\app\bridge\data\messages.json" goto :fail_leak
+if exist "%DIST%\app\bridge\data\config.json"   goto :fail_leak
+if exist "%DIST%\app\bridge\data\familysql_queue.jsonl" goto :fail_leak
+
 echo [6/6] 生成启动脚本...
 (
     echo @echo off
@@ -117,6 +131,14 @@ exit /b 0
 
 :fail_nosrc
 echo [错误] 请在仓库根目录运行本脚本（缺少 run_all.py / collector / bridge）
+pause
+exit /b 1
+
+:fail_leak
+echo.
+echo [错误] 产物里残留真实数据（messages.json / config.json / familysql_queue.jsonl）。
+echo        这会把聊天记录和外发凭据一起分发出去，已中止构建。
+echo        请检查 [5/6] 之后的清理步骤是否被注释掉。
 pause
 exit /b 1
 
