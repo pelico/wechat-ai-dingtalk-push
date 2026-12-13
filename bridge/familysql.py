@@ -2,10 +2,16 @@
 
 契约对齐 master：src/wechat_ai_dingtalk/plugin.py
 - 批量投递：POST {familysql_url}/api/inbox，JSON 数组，Bearer token，15s 超时
+- 响应解析：received / duplicated / invalid / invalid_ids —— invalid 条目**不重试**
+  （master 也是这么处理的，重试无意义），否则会「面板显示已投递、实际没入库」
 - 连通测试：GET  {familysql_url}/api/metadata（200=ok，401=token 不对）
-- 失败落盘：jsonl 一行一条追加，容量上限（默认 5000）超出丢最旧
-- source_id 幂等去重：local-{shard}-{local_id} 优先，缺省按内容合成 hash
+- 失败落盘：jsonl 一行一条（带 v/key/item），容量上限（默认 5000）超出丢最旧
+- source：按**账号**区分（`wechat-<号指纹>`，无指纹时退回 `wechat`），
+  不用程序名——同一 familysql 可能同时接 master 与 win，source 是唯一能表达账号的字段
+- source_id：`{号指纹}-srv-{server_id}` 优先（服务端 ID 跨账号/跨重装稳定），
+  退化 `{号指纹}-local-{shard}-{local_id}`，再退化 `{号指纹}-hash-{内容摘要}`
 - kind 分类：text/voice/system/image/video/emoji/other；语音只留时长占位
+  映射表与 master 保持一致（新增类型两边同步改，否则同一条消息在两端归不同类）
 
 配置持久化：{BRIDGE_DATA_DIR}/config.json（原子写）。面板 /api/config 保存即
 热重载；初始默认值来自环境变量（COLLECT_CHATS / FAMILYSQL_URL / FAMILYSQL_TOKEN）。
@@ -31,10 +37,18 @@ QUEUE_FILENAME = "familysql_queue.jsonl"
 CONFIG_FILENAME = "config.json"
 
 # 消息类型名（db.MSG_TYPE_NAMES 中文）→ familysql kind
+# 与 master plugin.py 的 _KIND_BY_TYPE 保持同一口径：引用/合并转发算 text（参与归纳），
+# 文件暂归 other（master 也没有 file 这个枚举，新增会让 familysql 判 invalid）。
+# 两边要改就一起改，否则同一条消息在两个来源里会归到不同类。
 _KIND_BY_TYPE = {
-    "文本": "text", "语音": "voice", "系统": "system", "拍一拍": "system",
-    "图片": "image", "视频": "video", "表情": "emoji", "动画表情": "emoji",
-    "文件": "file", "引用": "other", "链接": "other", "小程序": "other",
+    "文本": "text",
+    "引用": "text", "引用消息": "text", "合并转发的聊天记录": "text",
+    "语音": "voice",
+    "图片": "image",
+    "视频": "video", "视频号": "video",
+    "表情": "emoji", "表情包": "emoji", "动画表情": "emoji",
+    "系统": "system", "系统消息": "system", "拍一拍": "system",
+    "文件": "other", "链接": "other", "小程序": "other",
     "位置": "other", "名片": "other", "转账": "other", "红包": "other",
 }
 _VOICE_LEN_RE = re.compile(r'voicelength="(\d+)"')
@@ -46,8 +60,10 @@ DEFAULTS = {
     "familysql_url": "",
     "familysql_token": "",
     "familysql_enabled": True,
-    "inbox_batch_size": 20,
-    "inbox_flush_interval": 30,  # 不足一批时最多延迟 N 秒入池
+    # 对齐 master：batch=1 表示收到即投（纯中转攒批没有语义价值）；
+    # 提高 batch 只会在采集延迟之上再叠一层等待，面板会显示投递滞后。
+    "inbox_batch_size": 1,
+    "inbox_flush_interval": 3,  # 仅 batch>1 时生效；不足一批时最多等 N 秒
     "inbox_queue_max": 5000,
 }
 
@@ -58,6 +74,25 @@ def config_path(data_dir: str | Path) -> Path:
 
 def queue_path(data_dir: str | Path) -> Path:
     return Path(data_dir) / QUEUE_FILENAME
+
+
+def queue_entry(line: str) -> tuple[str | None, dict | None]:
+    """解析队列一行 → (key, item)；坏行返回 (None, None)。
+
+    兼容两种格式：
+      - 本端 `{"v":1,"key":...,"item":{...}}`
+      - master 的裸 item 行（`{source/source_id/...}`，无 key/item 包装）
+    """
+    try:
+        obj = json.loads(line)
+    except ValueError:
+        return None, None
+    if not isinstance(obj, dict):
+        return None, None
+    if isinstance(obj.get("item"), dict):
+        item = obj["item"]
+        return str(obj.get("key") or item.get("source_id") or ""), item
+    return str(obj.get("source_id") or ""), obj
 
 
 class ConfigError(ValueError):
@@ -136,10 +171,17 @@ def save_config(data_dir: str | Path, cfg: dict[str, Any]) -> dict[str, Any]:
 
 
 def build_inbox_item(m: dict[str, Any]) -> dict[str, Any] | None:
-    """消息字典 → familysql inbox 记录（对齐 master _build_inbox_item）。"""
+    """消息字典 → familysql inbox 记录（对齐 master _build_inbox_item）。
+
+    账号维度（`account_tag`）由采集器随消息带上；缺省时退回 master 的写法
+    （source=wechat、source_id 不带账号前缀），兼容 demo 数据与外部推送。
+    """
     chat_key = str(m.get("user", "")).strip()
     if not chat_key:
         return None
+    tag = str(m.get("account_tag") or "").strip()
+    prefix = f"{tag}-" if tag else ""
+
     tname = str(m.get("type", "")) or "other"
     kind = _KIND_BY_TYPE.get(tname, "other")
     content = str(m.get("content", "") or "")
@@ -158,7 +200,10 @@ def build_inbox_item(m: dict[str, Any]) -> dict[str, Any] | None:
     elif kind in ("image", "video", "emoji"):
         content = content if content.startswith("[") else f"[{tname}]"
     else:
-        content = (f"[{tname}] " + content[:100].strip()).strip()
+        # 其他类型（文件/链接/小程序…）：内容本身常已带占位前缀，
+        # 避免拼出 "[文件] [文件] xxx.pdf"
+        body = content[:100].strip()
+        content = body if body.startswith("[") else f"[{tname}] {body}".strip()
     is_self = 1 if m.get("is_self") else 0
     sender = str(m.get("sender_name") or ("我" if is_self else ""))
     ts = ""
@@ -168,21 +213,36 @@ def build_inbox_item(m: dict[str, Any]) -> dict[str, Any] | None:
             ts = datetime.fromtimestamp(float(ct)).astimezone().isoformat(timespec="seconds")
         except (TypeError, ValueError, OSError, OverflowError):
             ts = ""
-    # source_id：本地库主键带 shard 前缀保证跨分片唯一；都没有则按内容合成
-    # （familysql 按 source_id 幂等去重，重复投递会被静默丢弃）
+    # source：按账号区分。source 是 inbox 契约里唯一能表达「哪个微信号」的字段
+    # （没有 account 列）；用程序名（-win）会让同一账号换实现后历史断裂。
+    source = f"wechat-{tag}" if tag else "wechat"
+
+    # source_id：服务端 ID 最稳（跨账号/跨重装/跨分片唯一）；
+    # 本地库主键必须带 shard 与账号前缀——两个号的库同名、local_id 都从 1 起，
+    # 不带前缀会算出一模一样的字符串，单键去重时后到的被静默丢弃。
     local_id = m.get("local_id")
     shard = str(m.get("shard", "") or "0")
-    if local_id:
-        source_id = f"local-{shard}-{local_id}"
+    server_id = m.get("server_id")
+    if server_id:
+        source_id = f"{prefix}srv-{server_id}"
+    elif local_id:
+        source_id = f"{prefix}local-{shard}-{local_id}"
     else:
         digest = hashlib.sha1(
             f"{chat_key}|{ts}|{sender}|{content}".encode("utf-8", "ignore")).hexdigest()[:16]
-        source_id = f"hash-{digest}"
+        source_id = f"{prefix}hash-{digest}"
+
+    # 会话名：昵称拿不到时上游会回退成 wxid，这里留空让 familysql 用历史名称兜底，
+    # 免得会话列表里冒出裸 ID。
+    chat_name = str(m.get("user_name", "") or "").strip()
+    if chat_name == chat_key:
+        chat_name = ""
+
     return {
-        "source": "wechat-win",
+        "source": source,
         "source_id": source_id,
         "chat_key": chat_key,
-        "chat_name": str(m.get("user_name", "") or ""),
+        "chat_name": chat_name,
         "sender": sender,
         "is_self": is_self,
         "kind": kind,
@@ -207,7 +267,8 @@ class FamilysqlPusher:
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._stop = False
-        self.stats = {"delivered": 0, "failed": 0, "dropped": 0, "received": 0}
+        self.stats = {"delivered": 0, "failed": 0, "dropped": 0, "received": 0,
+                      "duplicated": 0, "invalid": 0, "bad_lines": 0}
         self.last_error = ""
         # queue_rows 缓存：(mtime_ns, size) → 行数。面板每 5 秒查一次，
         # 队列文件通常不存在或没变化，没必要每次把整个 jsonl 读进内存数一遍。
@@ -309,7 +370,7 @@ class FamilysqlPusher:
             except OSError:
                 lines = []
         for key, item in buf:
-            lines.append(json.dumps({"key": key, "item": item}, ensure_ascii=False))
+            lines.append(json.dumps({"v": 1, "key": key, "item": item}, ensure_ascii=False))
         overflow = max(0, len(lines) - cap)
         if overflow:
             lines = lines[overflow:]
@@ -330,7 +391,7 @@ class FamilysqlPusher:
             if not batch:
                 break
             try:
-                self._post_batch([item for _, item in batch])
+                res = self._post_batch([item for _, item in batch])
             except Exception as e:
                 error = str(e)[:200]
                 self.last_error = error
@@ -344,17 +405,36 @@ class FamilysqlPusher:
                 break  # 连续失败立即停止，等下次重试（避免雪崩）
             with self._lock:
                 del self._buf[:len(batch)]
-            for key, _ in batch:
-                self._on_status(key, "ok", "已投递 familysql")
-            self.stats["delivered"] += len(batch)
-            flushed += len(batch)
+            # familysql 会回传 invalid_ids：这些条目永久无效（时间戳解析不了、
+            # kind 不认识…），重试没有意义。必须如实标失败——否则面板显示
+            # 「已投递」而实际没入库，等于静默丢消息。
+            invalid = set(res.get("invalid_ids") or [])
+            bad = 0
+            for key, item in batch:
+                if item.get("source_id") in invalid:
+                    bad += 1
+                    self._on_status(key, "failed", "familysql 判为无效条目（不重试）")
+                else:
+                    self._on_status(key, "ok", "已投递 familysql")
+            self.stats["invalid"] += bad
+            # delivered 只算真正入池的条数（对齐 master：duplicated 单列，不混进成功）
+            if "received" in res or "duplicated" in res:
+                self.stats["delivered"] += int(res.get("received") or 0)
+                self.stats["duplicated"] += int(res.get("duplicated") or 0)
+            else:
+                self.stats["delivered"] += len(batch) - bad
+            flushed += len(batch) - bad
         with self._lock:
             if not self._buf:
                 self._buf_since = None
         return {"flushed": flushed, "queued": queued, "error": error}
 
     def _retry_disk_queue(self) -> dict:
-        """磁盘队列重投：成功一批就重写文件摘掉对应行并回写消息状态，失败保留。"""
+        """磁盘队列重投：按 key 摘除已处理的行（成功的 + 判无效的），失败与坏行保留。
+
+        不能用「成功 N 条就切掉前 N 行」——队列里只要有一条坏行，条数与行号就错位，
+        会留下已投递的行、删掉没投递的行（master 也是按 source_id 集合剔除的）。
+        """
         p = queue_path(self.data_dir)
         if not p.exists():
             return {"retried": 0, "error": ""}
@@ -366,31 +446,48 @@ class FamilysqlPusher:
             return {"retried": 0, "error": ""}
         cfg = self._cfg()
         batch_size = max(1, int(cfg["inbox_batch_size"])) * 4
-        entries = []  # (key, item)
+        entries: list[tuple[str, dict]] = []
+        bad_lines = 0
         for ln in lines:
-            try:
-                obj = json.loads(ln)
-                entries.append((str(obj.get("key") or ""), obj.get("item") or {}))
-            except ValueError:
+            key, item = queue_entry(ln)
+            if item is None:
+                bad_lines += 1      # 坏行原样保留，不投递也不删（留给人工）
                 continue
+            entries.append((key or "", item))
+        self.stats["bad_lines"] = bad_lines
         ok_n = 0
         error = ""
+        done_keys: set[str] = set()   # 成功 + 判无效，都算「已处理」
         for i in range(0, len(entries), batch_size):
-            batch = [(k, it) for k, it in entries[i:i + batch_size] if it]
+            batch = entries[i:i + batch_size]
             if not batch:
                 continue
             try:
-                self._post_batch([it for _, it in batch])
-                ok_n += len(batch)
-                for key, _ in batch:
-                    self._on_status(key, "ok", "落盘队列重投成功")
+                res = self._post_batch([it for _, it in batch])
             except Exception as e:
                 error = str(e)[:200]
                 for key, _ in batch:
                     self._on_status(key, "queued", f"重投失败: {error}")
                 break
-        if ok_n:
-            keep = lines[ok_n:]
+            invalid = set(res.get("invalid_ids") or [])
+            for key, item in batch:
+                if item.get("source_id") in invalid:
+                    # 永久无效：必须摘除，否则每轮都重投同一批、永远失败
+                    self.stats["invalid"] += 1
+                    self._on_status(key, "failed", "familysql 判为无效条目（不重试）")
+                else:
+                    ok_n += 1
+                    self._on_status(key, "ok", "落盘队列重投成功")
+                if key:
+                    done_keys.add(key)
+            self.stats["duplicated"] += int(res.get("duplicated") or 0)
+        if done_keys:
+            keep: list[str] = []
+            for ln in lines:
+                key, item = queue_entry(ln)
+                if key and key in done_keys:
+                    continue
+                keep.append(ln)
             tmp = p.with_suffix(".tmp")
             tmp.write_text("\n".join(keep) + ("\n" if keep else ""), encoding="utf-8")
             os.replace(tmp, p)
@@ -442,7 +539,8 @@ class FamilysqlPusher:
     def _worker(self) -> None:
         while not self._stop:
             cfg = self._cfg()
-            flush_iv = max(5, int(cfg["inbox_flush_interval"]) or 30)
+            # batch=1 时 enqueue 会直接唤醒，这里用不到等待；仅攒批时才生效
+            flush_iv = max(1, int(cfg["inbox_flush_interval"]) or 3)
             with self._lock:
                 due = (self._buf_since is not None
                        and time.time() - self._buf_since >= flush_iv)

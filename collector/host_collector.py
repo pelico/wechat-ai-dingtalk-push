@@ -23,6 +23,10 @@
   NICK_REFRESH_EVERY   每 N 轮刷新一次昵称映射（默认 30）
   SESSION_DISCOVERY    会话发现开关（默认开；0 = 不向桥上报会话元数据）
   WAL_MERGE_FIX        快照 WAL 合并修正（默认开；0 = 用库里原始实现）
+  WECHAT_ACCOUNT       账号目录名（如 wxid_xxx_124a）。**多账号机器务必显式指定**：
+                       不指定时库按「最近修改的 .db」挑选，运行中读失败还会静默
+                       切到另一个账号——两个号的会话会混进同一条投递链路。
+                       指定后：启动即校验，运行期被切换则告警并重建，不回退。
 
 WAL 合并修正（默认开）：包里 `_merge_wal()` 会改写 page 1 的「数据库页数」字段，
 而 WCDB 故意不维护该字段（message_0.db 写的是 24，文件实际 7680 页），改了会让
@@ -38,6 +42,7 @@ import argparse
 import copy
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -61,6 +66,10 @@ ALLOW_CHATS = {c.strip() for c in os.getenv("COLLECT_CHATS", "").split(",") if c
 SESSION_DISCOVERY = os.getenv("SESSION_DISCOVERY", "1").strip().lower() not in ("0", "false", "off")
 # 快照 WAL 合并修正（默认开）：不加这层的话，微信在后台时常「几轮都收不到新消息」
 WAL_MERGE_FIX = os.getenv("WAL_MERGE_FIX", "1").strip().lower() not in ("0", "false", "off")
+# 账号目录名（留空 = 交给库按最近修改的 .db 自动挑；多账号机器建议显式指定）
+WECHAT_ACCOUNT = os.getenv("WECHAT_ACCOUNT", "").strip()
+# server_id 补丁（默认开）：库查了 server_id 却没放进返回字典，source_id 需要它
+MSG_ROW_FIX = os.getenv("MSG_ROW_FIX", "1").strip().lower() not in ("0", "false", "off")
 
 # 采集器运行状态（真心跳 + 密钥读取统计，随每轮上报给桥）
 _STARTED_AT = int(time.time())       # 进程启动时间
@@ -189,14 +198,36 @@ def build_db():
             print(f"[warn] WAL 快照修正安装失败，继续用库原始逻辑: {e}", file=sys.stderr)
 
     db_dir = os.getenv("WECHAT_DB_DIR", "").strip() or None
+
+    # server_id 补丁：库的 SELECT 带了 server_id，但组装返回字典时丢掉了。
+    # source_id 想用服务端 ID（跨账号/跨重装稳定）就得把它补回来，纯读侧改动。
+    if MSG_ROW_FIX:
+        try:
+            import msg_row_fix
+            print(f"[pass] {msg_row_fix.install(db_mod)}")
+        except Exception as e:
+            print(f"[warn] server_id 补丁安装失败（source_id 退回 local- 前缀）: {e}",
+                  file=sys.stderr)
+
     try:
-        return db_mod.WeChatDB(db_dir=db_dir) if db_dir else db_mod.WeChatDB()
+        db = db_mod.WeChatDB(db_dir=db_dir, account=WECHAT_ACCOUNT or None)
     except RuntimeError as e:
         raise SystemExit(
             f"[error] {e}\n"
             "请先登录 Windows 微信 4.x（需存在 xwechat_files/<账号>/db_storage/）。\n"
-            "如数据目录非默认位置，可设置环境变量 WECHAT_DB_DIR 指向 xwechat_files 根目录。"
+            "如数据目录非默认位置，可设置环境变量 WECHAT_DB_DIR 指向 xwechat_files 根目录。\n"
+            "多账号机器请设 WECHAT_ACCOUNT=<账号目录名>，避免自动挑到另一个号。"
         ) from e
+
+    # 显式指定账号却没生效 → 直接退出。宁可起不来，也不要把另一个小号的聊天推出去。
+    actual = getattr(db, "account", "") or "?"
+    if WECHAT_ACCOUNT and actual != WECHAT_ACCOUNT:
+        raise SystemExit(
+            f"[error] 指定账号 {WECHAT_ACCOUNT} 未生效（库实际选中 {actual}）。\n"
+            f"请确认 {WECHAT_ACCOUNT} 目录下有 db_storage，且该账号已登录。"
+        )
+    print(f"[info] 采集账号: {actual}" + ("（WECHAT_ACCOUNT 指定）" if WECHAT_ACCOUNT else "（自动选择）"))
+    return db
 
 
 # ---------------------------------------------------------------------------
@@ -204,8 +235,25 @@ def build_db():
 # ---------------------------------------------------------------------------
 _nick_map: dict[str, str] = {}
 _self_wxid: str = ""
+_account_tag: str = ""            # 账号指纹（wxid 后 4 位），source / source_id 用
 _last_sessions_meta: list[dict[str, Any]] = []  # 上一轮全量会话快照（会话发现用）
 _nick_poll = 0
+
+
+def account_tag(db) -> str:
+    """账号指纹：取 wxid 后 4 位（不足以还原 wxid），供 source / source_id 区分账号。
+
+    两个号的本地库同名（message_0.db）、local_id 都从 1 起，若不带账号维度，
+    投给 familysql 的 source_id 会一模一样，单键去重时后到的被静默丢弃。
+    取到后缓存，避免刷昵称失败时每轮抖动。
+    """
+    global _account_tag
+    if _account_tag:
+        return _account_tag
+    wxid = _self_wxid or re.sub(r"_\w{4}$", "", getattr(db, "account", "") or "")
+    if wxid:
+        _account_tag = wxid[-4:]
+    return _account_tag
 
 
 def refresh_nick_map(db, sessions: list[dict[str, Any]]) -> None:
@@ -256,14 +304,18 @@ def collect_once(db, state: dict[str, Any], *, full_sweep: bool,
             refresh_nick_map(db, sessions)
         except Exception:
             pass  # 昵称失败不影响采集，user_name 退回会话 ID
+    tag = account_tag(db)
     meta: list[dict[str, Any]] = []
     for s in sessions:
         user = s.get("user") or s.get("username") or s.get("wxid") or ""
         if not user:
             continue
         last_time = s.get("last_time") or 0
-        meta.append({"user": user, "name": _nick_map.get(user, user), "last_time": last_time})
-        if wl and user not in wl:
+        name = _nick_map.get(user, user)
+        meta.append({"user": user, "name": name, "last_time": last_time})
+        # 白名单：username 或显示名命中都算（对齐 master 的 chat_allowlist 语义，
+        # 否则从 master 管理台拷过来的白名单全是显示名，一条都匹配不上）
+        if wl and user not in wl and name not in wl:
             continue
         if not full_sweep and last_time and sess_time.get(user) == last_time:
             continue  # 会话无动静，跳过消息查询
@@ -278,6 +330,9 @@ def collect_once(db, state: dict[str, Any], *, full_sweep: bool,
             m["user"] = user
             m["user_name"] = _nick_map.get(user, user)
             m["is_self"] = 1 if (_self_wxid and m.get("sender_username") == _self_wxid) else 0
+            if tag:
+                # 账号维度随消息走：桥据此拼 source / source_id（两个号不互撞）
+                m["account_tag"] = tag
             sid = str(m.get("sender_username", ""))
             if sid in _nick_map:
                 m["sender_name"] = _nick_map[sid]
@@ -334,10 +389,36 @@ def run_loop(db, state: dict[str, Any], deliver, *,
     """
     poll = 0
     consec_key_fail = 0
+    account_mismatch = 0
+    expected_account = getattr(db, "account", "") or ""
     REBUILD_EVERY = 5
     while True:
         poll += 1
         delay = POLL_INTERVAL
+
+        # 账号被库静默切换（读失败时库内部 _try_other_accounts）：本轮直接不采集。
+        # 切了还照跑，会把另一个小号的会话混进同一 source 投出去——比少采一轮严重得多。
+        cur_account = getattr(db, "account", "") or ""
+        if expected_account and cur_account != expected_account:
+            account_mismatch += 1
+            print(f"[error] 采集账号被切换：期望 {expected_account}，实际 {cur_account}，"
+                  f"本轮不采集（第 {account_mismatch} 次）", file=sys.stderr)
+            if account_mismatch % 3 == 1:
+                try:
+                    db2 = build_db()
+                    if getattr(db2, "account", "") == expected_account:
+                        db = db2
+                        print("[ok] 已重建 WeChatDB，账号恢复", file=sys.stderr)
+                except Exception as be:
+                    print(f"[warn] 重建 WeChatDB 失败: {be}", file=sys.stderr)
+            if account_mismatch >= 30:
+                raise SystemExit(
+                    "[error] 账号持续被切换，已停止采集。"
+                    "请设置 WECHAT_ACCOUNT=<账号目录名> 固定账号后重启。")
+            time.sleep(delay)
+            continue
+        account_mismatch = 0
+
         before = None   # 本轮水位快照：未成功提交前一律可回滚
         try:
             full_sweep = force_full or (poll % FULL_SWEEP_EVERY == 0)

@@ -11,6 +11,7 @@ from __future__ import annotations
 import atexit
 import json
 import os
+import secrets
 import threading
 import time
 from collections import Counter, deque
@@ -26,8 +27,38 @@ DATA_DIR = Path(os.getenv("BRIDGE_DATA_DIR", "/app/data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 STORE_PATH = DATA_DIR / "messages.json"
 SESSIONS_PATH = DATA_DIR / "sessions.json"
-TOKEN = os.getenv("BRIDGE_TOKEN", "").strip() or None
 MAX_MESSAGES = int(os.getenv("BRIDGE_MAX_MESSAGES", "2000"))
+# 聊天内容明文落盘开关：messages.json 含完整聊天记录，介意可设 0 改成纯内存
+# （重启后历史清空，面板只保留本次运行收到的消息）
+PERSIST = os.getenv("BRIDGE_PERSIST", "1").strip().lower() not in ("0", "false", "off")
+
+
+def _is_loopback(host: str) -> bool:
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+BRIDGE_HOST = os.getenv("BRIDGE_HOST", "127.0.0.1").strip() or "127.0.0.1"
+TOKEN = os.getenv("BRIDGE_TOKEN", "").strip() or None
+
+# 非回环监听 + 没配 token = 消息读取对局域网裸奔。自动生成一个并落盘，
+# 避免「只改 BRIDGE_HOST 就暴露」；回环场景保持无鉴权，不打断本机面板体验。
+if not TOKEN and not _is_loopback(BRIDGE_HOST) \
+        and os.getenv("BRIDGE_TOKEN_DISABLE", "") != "1":
+    token_file = DATA_DIR / "bridge_token.txt"
+    try:
+        TOKEN = token_file.read_text(encoding="utf-8").strip() or None
+    except OSError:
+        TOKEN = None
+    if not TOKEN:
+        TOKEN = secrets.token_urlsafe(32)
+        token_file.write_text(TOKEN, encoding="utf-8")
+        try:
+            os.chmod(token_file, 0o600)
+        except OSError:
+            pass
+    print(f"[warn] 监听 {BRIDGE_HOST} 且未设 BRIDGE_TOKEN：已自动生成并写入 {token_file}\n"
+          "       面板首次访问需在弹窗填入该 token，或改用 BRIDGE_TOKEN 环境变量（BRIDGE_TOKEN_DISABLE=1 可关闭此保护）",
+          flush=True)
 
 app = FastAPI(title="WeChat read-only bridge")
 
@@ -48,6 +79,8 @@ def _key(m: dict[str, Any]) -> str:
 
 def _load() -> None:
     global _messages, _seen, _last_ingest_at
+    if not PERSIST:
+        return
     if STORE_PATH.exists():
         try:
             data = json.loads(STORE_PATH.read_text(encoding="utf-8"))
@@ -74,6 +107,9 @@ def _persist() -> None:
     # 原子写：先写临时文件再替换，避免进程中断留下半截 JSON（_load 会静默丢弃损坏文件）
     # 紧凑序列化：indent=2 会让文件大 ~23%，且解析更慢（这份文件是缓存，不需要人读）
     global _persist_dirty
+    if not PERSIST:
+        _persist_dirty = False
+        return
     tmp = STORE_PATH.with_suffix(".json.tmp")
     tmp.write_text(
         json.dumps(list(_messages), ensure_ascii=False, separators=(",", ":")),
@@ -372,6 +408,9 @@ def stats(authorization: str | None = Header(default=None)) -> dict[str, Any]:
         "queue_watermark": fs_pusher.queue_rows(),
         "queue_dropped": fs_pusher.stats["dropped"],
         "fs_delivered": fs_pusher.stats["delivered"],
+        "fs_duplicated": fs_pusher.stats["duplicated"],
+        "fs_invalid": fs_pusher.stats["invalid"],
+        "fs_bad_lines": fs_pusher.stats["bad_lines"],
         "fs_failed": fs_pusher.stats["failed"],
         "fs_received": fs_pusher.stats["received"],
         "fs_last_error": fs_pusher.last_error[:200],

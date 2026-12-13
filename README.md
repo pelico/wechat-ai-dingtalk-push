@@ -63,12 +63,37 @@ BRIDGE_TOKEN=$(python -c "import secrets;print(secrets.token_urlsafe(32))") dock
 | `BATCH_LIMIT` | `200` | 单会话单批上限 |
 | `FULL_SWEEP_EVERY` / `NICK_REFRESH_EVERY` | `30` / `30` | 全量扫描兜底 / 昵称刷新周期 |
 | `WECHAT_DB_DIR` | 自动探测 | `xwechat_files` 根目录 |
+| `WECHAT_ACCOUNT` | 空（自动） | 账号目录名。**多账号机器必须指定**：不指定时按「最近修改的 .db」挑，读失败还会静默切账号 |
+| `MSG_ROW_FIX` | `1` | 补回 `server_id`（`source_id` 优先用 `srv-` 前缀）；`0` 关闭 |
+| `BRIDGE_PERSIST` | `1` | `0` = 聊天记录只留内存，不写 `messages.json`（重启即清空） |
+| `BRIDGE_TOKEN_DISABLE` | 空 | `1` = 关闭「非回环监听时自动生成 token」的保护（知情项） |
 
 增量预筛：`session.db` 的 `last_timestamp` 未变的会话跳过查询，每 `FULL_SWEEP_EVERY` 轮全量兜底一次。
 
 ## familysql 投递（可选）
 
-面板 **⚙ 设置** 配置（保存即热重载）：会话白名单勾选 + familysql 地址/Token/批量参数。未配置时消息仅入面板缓存。链路：入库 → 攒批 → `POST {url}/api/inbox`（Bearer，按 `source_id` 幂等去重）→ 失败落盘 `familysql_queue.jsonl` 自动重投。语音/图片/视频只投占位，不投二进制。
+面板 **⚙ 设置** 配置（保存即热重载）：会话白名单勾选 + familysql 地址/Token/批量参数。未配置时消息仅入面板缓存。链路：入库 → 投递 → `POST {url}/api/inbox`（Bearer，按 `source_id` 幂等去重）→ 失败落盘 `familysql_queue.jsonl` 自动重投。语音/图片/视频只投占位，不投二进制。
+
+默认**收到即投**（`inbox_batch_size=1`），攒批只会把采集延迟再叠一层。与 master 插件同一套契约：
+
+| 字段 | 规则 |
+|---|---|
+| `source` | `wechat-<号指纹>`（wxid 后 4 位）；无指纹时 `wechat`。**按账号区分，不按程序区分** |
+| `source_id` | `<指纹>-srv-<server_id>` → `<指纹>-local-<shard>-<local_id>` → `<指纹>-hash-<摘要>` |
+| `kind` | `text/voice/image/video/emoji/system/other`（与 master 同一张映射表；文件归 `other`） |
+| `invalid_ids` | 响应里判无效的条目标 `failed` 且**不重投**，面板可见 |
+
+同一 familysql 接多个号时，每个号一个 `source`；**同一个群只挂一个号**，否则同一条群消息会被两个号各采一份，`is_self` 相反，在分析端分裂成两个发言人。
+
+## 多账号与切换保护
+
+本机若存在多个 `xwechat_files/<账号>/`，库默认「取最近修改的 `.db`」，读取失败还会切到另一个账号。这会把另一个号的聊天混进同一条投递链路，所以：
+
+```bash
+WECHAT_ACCOUNT=wxid_xxxx_124a python run_all.py   # 固定账号，启动即校验
+```
+
+指定后：启动时账号不符直接退出；运行期被库切换则打印 `[error]`、跳过本轮采集并尝试重建，连续 30 次仍不恢复就停止（宁可停，不串号）。
 
 ## 自检清单
 
@@ -81,4 +106,4 @@ BRIDGE_TOKEN=$(python -c "import secrets;print(secrets.token_urlsafe(32))") dock
 
 - **WAL 警告（已修复，2026-12-13）**：微信在线时 WAL 活跃写入，库里 `_merge_wal` 会改写 page 1 页数字段，导致 `quick_check` 失败并退回仅主库快照，表现为「几轮没有、之后一起出现」。`collector/wal_snapshot_fix.py` 已覆盖修正（只去掉页数改写，仍过 `quick_check`，不通过照旧退回主库），`WAL_MERGE_FIX=0` 可回退。详见 `docs/阶段总结-2026-12-13.md`。
 - **实测记录**（2026-12-09，账号已脱敏）：`--once` 拉取 4 条真实消息推送桥，前端正确显示昵称与时间。
-- **明文落盘知情项**：`data/messages.json` 与水位文件均为明文含聊天内容，仅建议个人设备自用。
+- **明文落盘知情项**：`data/messages.json` 与水位文件均为明文含聊天内容，仅建议个人设备自用；介意可设 `BRIDGE_PERSIST=0`（只留内存）。
