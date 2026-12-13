@@ -42,6 +42,7 @@ _VOICE_LEN_RE = re.compile(r'voicelength="(\d+)"')
 DEFAULTS = {
     "version": 1,
     "whitelist": [],            # 空列表 = 不过滤（全部会话）
+    "poll_interval": 30,        # 采集器轮询间隔秒（面板可调，1-600；热重载）
     "familysql_url": "",
     "familysql_token": "",
     "familysql_enabled": True,
@@ -69,6 +70,10 @@ def load_config(data_dir: str | Path) -> dict[str, Any]:
     env_chats = [s.strip() for s in os.getenv("COLLECT_CHATS", "").split(",") if s.strip()]
     if env_chats:
         cfg["whitelist"] = env_chats
+    try:
+        cfg["poll_interval"] = int(os.getenv("POLL_INTERVAL", "30"))
+    except ValueError:
+        cfg["poll_interval"] = 30
     if os.getenv("FAMILYSQL_URL", "").strip():
         cfg["familysql_url"] = os.getenv("FAMILYSQL_URL", "").strip()
     if os.getenv("FAMILYSQL_TOKEN", "").strip():
@@ -109,6 +114,15 @@ def save_config(data_dir: str | Path, cfg: dict[str, Any]) -> dict[str, Any]:
         raise ConfigError("inbox_queue_max 至少 100")
     merged["inbox_batch_size"], merged["inbox_flush_interval"] = batch, flush_iv
     merged["inbox_queue_max"] = qmax
+    try:
+        pi = int(merged["poll_interval"])
+    except (TypeError, ValueError):
+        raise ConfigError("轮询间隔必须是整数")
+    # 下限 5 秒：每轮若微信库有变动会整库重建快照（约 30MB 解密），
+    # 间隔过小会与微信自身写盘抢磁盘、也让采集进程长时间占 CPU。
+    if not 5 <= pi <= 600:
+        raise ConfigError("轮询间隔取值 5-600 秒（低于 5 秒会频繁重建整库快照）")
+    merged["poll_interval"] = pi
     wl = merged["whitelist"]
     if not isinstance(wl, list) or any(not isinstance(x, str) or len(x) > 64 for x in wl):
         raise ConfigError("whitelist 必须是 username 字符串数组")
@@ -195,13 +209,31 @@ class FamilysqlPusher:
         self._stop = False
         self.stats = {"delivered": 0, "failed": 0, "dropped": 0, "received": 0}
         self.last_error = ""
+        # queue_rows 缓存：(mtime_ns, size) → 行数。面板每 5 秒查一次，
+        # 队列文件通常不存在或没变化，没必要每次把整个 jsonl 读进内存数一遍。
+        self._qr_lock = threading.Lock()
+        self._qr_sig: tuple[int, int] | None = None
+        self._qr_n = 0
+        # 配置缓存（TTL 1 秒）：入库时每条消息都要判断「是否已配置/批量多大」，
+        # 原来每条都读一次 config.json（约 0.2ms × N）。面板保存后 ≤1 秒生效。
+        self._cfg_cache: tuple[float, dict[str, Any]] | None = None
         self._thread = threading.Thread(target=self._worker, daemon=True, name="familysql-push")
         self._thread.start()
 
     # ---- 状态与入队 ----
 
-    def configured(self) -> bool:
+    def _cfg(self, ttl: float = 1.0) -> dict[str, Any]:
+        """带 TTL 的配置读取：热重载延迟 ≤ttl 秒，换来批量入库不再每行读一次文件。"""
+        now = time.time()
+        c = self._cfg_cache
+        if c is not None and now - c[0] < ttl:
+            return c[1]
         cfg = load_config(self.data_dir)
+        self._cfg_cache = (now, cfg)
+        return cfg
+
+    def configured(self) -> bool:
+        cfg = self._cfg()
         return bool(cfg["familysql_enabled"] and cfg["familysql_url"])
 
     def enqueue(self, key: str, item: dict[str, Any]) -> None:
@@ -211,7 +243,7 @@ class FamilysqlPusher:
             if self._buf_since is None:
                 self._buf_since = time.time()
             n = len(self._buf)
-        cfg = load_config(self.data_dir)
+        cfg = self._cfg()
         if n >= int(cfg["inbox_batch_size"]):
             self._wake.set()
 
@@ -220,23 +252,44 @@ class FamilysqlPusher:
             return len(self._buf)
 
     def queue_rows(self) -> int:
+        """磁盘队列待重投条数。按 (mtime, size) 缓存：未变化不重读文件。
+
+        正常运行时队列文件为空或不存在 → 命中缓存/直接返回 0；
+        失败落盘或重投后文件被原子替换，mtime 变化 → 下次自动重数。
+        """
         p = queue_path(self.data_dir)
-        if not p.exists():
-            return 0
         try:
-            return sum(1 for line in p.read_text(encoding="utf-8").splitlines() if line.strip())
+            st = p.stat()
+        except OSError:
+            with self._qr_lock:
+                self._qr_sig, self._qr_n = None, 0
+            return 0
+        sig = (st.st_mtime_ns, st.st_size)
+        with self._qr_lock:
+            if sig == self._qr_sig:
+                return self._qr_n
+        n = 0
+        try:
+            # 流式逐行计数：不把整个文件读成一个字符串再 splitlines（大队列省内存）
+            with p.open("r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if line.strip():
+                        n += 1
         except OSError:
             return 0
+        with self._qr_lock:
+            self._qr_sig, self._qr_n = sig, n
+        return n
 
     # ---- 投递 ----
 
     def _headers(self) -> dict[str, str]:
-        cfg = load_config(self.data_dir)
+        cfg = self._cfg()
         token = str(cfg["familysql_token"] or "")
         return {"Authorization": f"Bearer {token}"} if token else {}
 
     def _post_batch(self, items: list[dict]) -> dict:
-        cfg = load_config(self.data_dir)
+        cfg = self._cfg()
         url = str(cfg["familysql_url"]).strip().rstrip("/")
         resp = requests.post(f"{url}/api/inbox", json=items,
                              headers=self._headers(), timeout=15)
@@ -245,7 +298,7 @@ class FamilysqlPusher:
 
     def _save_to_queue(self, buf: list[tuple[str, dict]]) -> None:
         """投递失败：追加磁盘队列（jsonl 一行一条），容量上限丢最旧。"""
-        cfg = load_config(self.data_dir)
+        cfg = self._cfg()
         cap = int(cfg["inbox_queue_max"])
         p = queue_path(self.data_dir)
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -267,7 +320,7 @@ class FamilysqlPusher:
 
     def _drain_locked_buffer(self) -> dict:
         """取一整批缓冲投递；成功 ok，失败落盘 queued。返回摘要。"""
-        cfg = load_config(self.data_dir)
+        cfg = self._cfg()
         batch_size = max(1, int(cfg["inbox_batch_size"]))
         flushed = queued = 0
         error = ""
@@ -311,7 +364,7 @@ class FamilysqlPusher:
             return {"retried": 0, "error": ""}
         if not lines:
             return {"retried": 0, "error": ""}
-        cfg = load_config(self.data_dir)
+        cfg = self._cfg()
         batch_size = max(1, int(cfg["inbox_batch_size"])) * 4
         entries = []  # (key, item)
         for ln in lines:
@@ -366,7 +419,7 @@ class FamilysqlPusher:
 
     def test_connection(self) -> dict[str, Any]:
         """管理台连接测试：GET /api/metadata（对齐 master test_familysql）。"""
-        cfg = load_config(self.data_dir)
+        cfg = self._cfg()
         url = str(cfg["familysql_url"] or "").strip().rstrip("/")
         if not url:
             return {"ok": False, "detail": "未配置 URL"}
@@ -388,7 +441,7 @@ class FamilysqlPusher:
 
     def _worker(self) -> None:
         while not self._stop:
-            cfg = load_config(self.data_dir)
+            cfg = self._cfg()
             flush_iv = max(5, int(cfg["inbox_flush_interval"]) or 30)
             with self._lock:
                 due = (self._buf_since is not None

@@ -139,6 +139,11 @@ def main() -> None:
         print(f"[ok] 直存 {r['added']} 条 -> 总计 {r['total']}")
         return True
 
+    # 会话发现 + 真心跳：进程内直报（仅元数据，无消息内容）
+    def deliver_sessions(sessions, status=None):
+        bridge_app.ingest_sessions(sessions, status)
+        return True
+
     db = hc.build_db()
     hc.assert_readonly_modules()
     state = hc.load_state()
@@ -148,6 +153,7 @@ def main() -> None:
     print("[info] 只读模式：仅调用 wechatauto.db 读库 API")
     try:
         hc.run_loop(db, state, deliver=deliver, config_fn=bridge_app.config_public,
+                    sessions_fn=deliver_sessions if hc.SESSION_DISCOVERY else None,
                     dry_run=args.dry_run, once=args.once, force_full=args.force_full)
     finally:
         server.should_exit = True

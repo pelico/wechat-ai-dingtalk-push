@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import threading
@@ -24,6 +25,7 @@ from pydantic import BaseModel
 DATA_DIR = Path(os.getenv("BRIDGE_DATA_DIR", "/app/data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 STORE_PATH = DATA_DIR / "messages.json"
+SESSIONS_PATH = DATA_DIR / "sessions.json"
 TOKEN = os.getenv("BRIDGE_TOKEN", "").strip() or None
 MAX_MESSAGES = int(os.getenv("BRIDGE_MAX_MESSAGES", "2000"))
 
@@ -60,53 +62,157 @@ def _load() -> None:
                             _last_ingest_at = ra
         except Exception:
             pass
+    # _seen 必须与窗口内容严格一致：deque 满了会丢弃最旧的，对应 key 也要淘汰，
+    # 否则常驻进程的 _seen 只增不减（每天约 +5000 个 key，一年上百 MB）。
+    _seen = {_key(m) for m in _messages}
+
+
+_persist_dirty = False
 
 
 def _persist() -> None:
     # 原子写：先写临时文件再替换，避免进程中断留下半截 JSON（_load 会静默丢弃损坏文件）
+    # 紧凑序列化：indent=2 会让文件大 ~23%，且解析更慢（这份文件是缓存，不需要人读）
+    global _persist_dirty
     tmp = STORE_PATH.with_suffix(".json.tmp")
     tmp.write_text(
-        json.dumps(list(_messages), ensure_ascii=False, indent=2), encoding="utf-8"
+        json.dumps(list(_messages), ensure_ascii=False, separators=(",", ":")),
+        encoding="utf-8",
     )
     os.replace(tmp, STORE_PATH)
+    _persist_dirty = False
+
+
+def _mark_dirty() -> None:
+    """入库/状态变化只置脏，由后台线程合并落盘（原来每批都全量重写 1MB 文件）。"""
+    global _persist_dirty
+    _persist_dirty = True
+
+
+def _flush_on_exit() -> None:
+    """退出前把未落盘的脏数据写掉（最多丢 1 秒）。
+
+    用带超时的抢锁：退出时后台线程可能正卡在写文件上，不能无限等（否则进程挂死）。
+    """
+    if not _persist_dirty:
+        return
+    if not _lock.acquire(timeout=2):
+        return
+    try:
+        if _persist_dirty:
+            _persist()
+    except Exception:
+        pass
+    finally:
+        _lock.release()
+
+
+atexit.register(_flush_on_exit)
 
 
 _load()
+
+# ---------------------------------------------------------------------------
+# 会话发现：采集器每轮上报全部会话元数据（会话 ID / 昵称 / 最近活跃时间），
+# 不含任何消息内容。面板「设置 → 会话白名单」据此展示全部会话，勾选即采集。
+# ---------------------------------------------------------------------------
+_sessions: dict[str, dict[str, Any]] = {}
+_collector_status: dict[str, Any] = {}   # 采集器最近一次运行状态（pid/密钥统计等）
+_last_status_at: int = 0                 # 采集器最近一次上报时间（真心跳）
+
+
+def _sessions_load() -> None:
+    global _sessions
+    if SESSIONS_PATH.exists():
+        try:
+            data = json.loads(SESSIONS_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                _sessions = {str(k): v for k, v in data.items() if isinstance(v, dict)}
+        except Exception:
+            pass  # 损坏文件静默丢弃，下次上报重建
+
+
+def _sessions_persist_locked() -> None:
+    # 调用方须持有 _lock。原子写，避免进程中断留下半截 JSON。
+    tmp = SESSIONS_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(_sessions, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, SESSIONS_PATH)
+
+
+def ingest_sessions(items: list[dict[str, Any]],
+                    status: dict[str, Any] | None = None) -> dict[str, Any]:
+    """会话发现入库：合并元数据，有变化才落盘（采集器每轮上报，多数轮次无变化）。
+
+    status：采集器运行状态（pid / 启动时间 / 密钥提取统计），每轮覆盖——
+    它的存在本身就是采集器的「真心跳」（无论有无新消息，每轮必报）。
+    """
+    global _collector_status, _last_status_at
+    changed = False
+    with _lock:
+        if isinstance(status, dict) and status:
+            _collector_status = status
+            _last_status_at = int(time.time())
+        for it in items or []:
+            u = str(it.get("user") or "").strip()
+            if not u:
+                continue
+            name = str(it.get("name") or "").strip()
+            lt = int(it.get("last_time") or 0)
+            cur = _sessions.get(u)
+            if cur is None:
+                _sessions[u] = {"chat_id": u, "name": name or u,
+                                "last_time": lt, "updated_at": int(time.time())}
+                changed = True
+                continue
+            # 昵称合并：已有真实昵称时不被「裸会话 ID」覆盖
+            if name and name != u and (not cur.get("name") or cur["name"] == cur["chat_id"]):
+                cur["name"] = name
+                changed = True
+            if lt > int(cur.get("last_time") or 0):
+                cur["last_time"] = lt
+                changed = True
+        if changed:
+            _sessions_persist_locked()
+    return {"ok": True, "sessions": len(_sessions), "changed": changed}
+
+
+_sessions_load()
 
 # ---------------------------------------------------------------------------
 # familysql 资料池投递（与 master 插件同构）：配置热重载 + 缓冲批量 + 落盘重试
 # ---------------------------------------------------------------------------
 import familysql as fs  # noqa: E402
 
-_delivery_dirty = False
-
 
 def _on_delivery_status(key: str, status: str, detail: str) -> None:
     """pusher 线程回调：按 key 更新消息投递状态（内存即时生效，落盘由节流线程负责）。"""
-    global _delivery_dirty
     with _lock:
         for m in reversed(_messages):
             if _key(m) == key:
                 m["delivery"] = {"familysql": status, "detail": detail[:200]}
                 break
-    _delivery_dirty = True
+    _mark_dirty()
 
 
-def _persist_delivery_loop() -> None:
-    global _delivery_dirty
+def _persist_loop() -> None:
+    """统一落盘线程：入库与投递状态都只置脏，这里每 1 秒合并写一次。
+
+    原来每批入库都全量重写 messages.json（2000 条 ≈ 109 万字节 / 19ms），
+    两条写路径还会互相覆盖。现在最多 1 秒合并一次，崩溃窗口 ≤1 秒。
+    """
     while True:
-        if _delivery_dirty:
-            _delivery_dirty = False
+        if _persist_dirty:
             try:
                 with _lock:
-                    _persist()
+                    if _persist_dirty:
+                        _persist()
             except Exception:
-                _delivery_dirty = True
-        time.sleep(3)
+                _mark_dirty()   # 写失败保留脏标记，下一轮重试
+        time.sleep(1)
 
 
 fs_pusher = fs.FamilysqlPusher(DATA_DIR, _on_delivery_status)
-threading.Thread(target=_persist_delivery_loop, daemon=True, name="delivery-persist").start()
+threading.Thread(target=_persist_loop, daemon=True, name="bridge-persist").start()
 
 
 def config_public() -> dict[str, Any]:
@@ -139,6 +245,7 @@ class PushBody(BaseModel):
 class ConfigBody(BaseModel):
     """部分更新：只改显式传入的字段；token 传空字符串 = 清除。"""
     whitelist: list[str] | None = None
+    poll_interval: int | None = None
     familysql_url: str | None = None
     familysql_token: str | None = None
     familysql_enabled: bool | None = None
@@ -166,7 +273,8 @@ def health() -> dict[str, Any]:
 def ingest_messages(messages: list[dict[str, Any]], source: str = "") -> dict[str, Any]:
     """入库入口：HTTP /api/ingest 与一体化模式的进程内直存共用此函数。
 
-    去重（shard:user:sort_seq）→ 打 received_at 时间戳 → 原子持久化 → 刷新心跳。
+    去重（shard:user:sort_seq）→ 打 received_at 时间戳 → 置脏（后台合并落盘）→
+    刷新心跳。窗口满时同步淘汰被挤出消息的去重键，保证 _seen 不随运行时长膨胀。
     """
     global _last_ingest_at
     added = 0
@@ -175,13 +283,16 @@ def ingest_messages(messages: list[dict[str, Any]], source: str = "") -> dict[st
             k = _key(m)
             if k in _seen:
                 continue
+            if len(_messages) >= MAX_MESSAGES:
+                # deque 会自动丢弃最左（最旧）一条，对应的去重键必须一起淘汰
+                _seen.discard(_key(_messages[0]))
             _seen.add(k)
             m.setdefault("received_at", int(time.time()))
             _messages.append(m)
             _init_delivery(m, k)
             added += 1
         if added:
-            _persist()
+            _mark_dirty()   # 由 persist 线程合并落盘（每批全量重写 1MB 太浪费）
         if messages:
             _last_ingest_at = int(time.time())
     return {"added": added, "total": len(_messages)}
@@ -195,10 +306,14 @@ def ingest(body: PushBody, authorization: str | None = Header(default=None)) -> 
 
 def _filter(items: list[dict[str, Any]], chat: str | None,
             q: str | None, mtype: str | None) -> list[dict[str, Any]]:
-    """统一过滤：会话（username 或昵称）、内容/发送者关键词、消息类型。"""
+    """统一过滤：会话（用户名/昵称精确匹配）、内容/发送者关键词、消息类型。
+
+    chat 用精确匹配而非子串：子串会让 wxid_abc 命中 wxid_abcdef，串会话。
+    面板点选传的就是完整 chat_id，精确匹配不影响使用；昵称也按全等匹配。
+    """
     if chat:
         items = [m for m in items
-                 if chat in str(m.get("user", "")) or chat in str(m.get("user_name", ""))]
+                 if str(m.get("user", "")) == chat or str(m.get("user_name", "")) == chat]
     if q:
         needle = q.lower()
         items = [m for m in items
@@ -231,19 +346,26 @@ def stats(authorization: str | None = Header(default=None)) -> dict[str, Any]:
     _check_auth(authorization)
     with _lock:
         items = list(_messages)
-        chats = Counter(str(m.get("user_name") or m.get("user") or "?") for m in items)
+        chat_counter = Counter(str(m.get("user_name") or m.get("user") or "?") for m in items)
         types = Counter(str(m.get("type") or "?") for m in items)
         last = _last_ingest_at
         pending = sum(1 for m in items
                       if (m.get("delivery") or {}).get("familysql") in ("pending", "queued"))
+    cfg = fs.load_config(DATA_DIR)   # 面板倒计时需要知道当前轮询间隔
     return {
         "total": len(items),
-        "chats": len(chats),
-        "chat_counts": dict(chats.most_common()),
+        "chats": len(chat_counter),
         "type_counts": dict(types.most_common()),
         "last_ingest_at": last,
         "server_now": int(time.time()),
         "max_messages": MAX_MESSAGES,
+        "poll_interval": int(cfg.get("poll_interval") or 30),
+        # 采集器真心跳与运行状态（最近一次 /api/sessions 上报）
+        "last_seen_at": max(last, _last_status_at),
+        "status_report_at": _last_status_at,
+        "key_reads": _collector_status.get("key_reads"),
+        "last_key_read_at": _collector_status.get("last_key_read_at"),
+        "collector_started_at": _collector_status.get("started_at"),
         # familysql 投递链路（对齐 master /api/status 的语义）
         "fs_configured": fs_pusher.configured(),
         "buffer_size": fs_pusher.buffer_size(),
@@ -257,9 +379,22 @@ def stats(authorization: str | None = Header(default=None)) -> dict[str, Any]:
     }
 
 
+class SessionsBody(BaseModel):
+    sessions: list[dict[str, Any]]
+    status: dict[str, Any] | None = None
+
+
+@app.post("/api/sessions")
+def sessions_upsert(body: SessionsBody, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    """采集器每轮上报：会话元数据（无消息内容）+ 运行状态（真心跳）。"""
+    _check_auth(authorization)
+    return ingest_sessions(body.sessions, body.status)
+
+
 @app.get("/api/chats")
 def chats(authorization: str | None = Header(default=None)) -> dict[str, Any]:
-    """会话列表（面板白名单编辑用）：按最近消息倒序，附白名单状态。"""
+    """会话列表（面板白名单编辑用）：已采集会话 + 会话发现到的未采集会话，
+    按最近活跃倒序，附白名单状态与采集标记。"""
     _check_auth(authorization)
     cfg = fs.load_config(DATA_DIR)
     wl = set(cfg["whitelist"])
@@ -275,12 +410,21 @@ def chats(authorization: str | None = Header(default=None)) -> dict[str, Any]:
             ct = m.get("create_time") or 0
             if ct > c["last_time"]:
                 c["last_time"] = ct
+        discovered = {u: dict(v) for u, v in _sessions.items()}
+    # 合并发现到的未采集会话（count=0）；已采集会话缺真实昵称时用发现昵称补
+    for u, d in discovered.items():
+        if u not in agg:
+            agg[u] = {"chat_id": u, "name": str(d.get("name") or u),
+                      "count": 0, "last_time": int(d.get("last_time") or 0)}
+        elif agg[u]["name"] == u and d.get("name") and d["name"] != u:
+            agg[u]["name"] = d["name"]
     for u in cfg["whitelist"]:
         if u not in agg:
             agg[u] = {"chat_id": u, "name": u, "count": 0, "last_time": 0}
     items = sorted(agg.values(), key=lambda x: x["last_time"], reverse=True)
     for c in items:
         c["whitelisted"] = (not wl) or (c["chat_id"] in wl)
+        c["collected"] = c["count"] > 0
     return {"chats": items, "whitelist": cfg["whitelist"], "filter_all": not wl}
 
 

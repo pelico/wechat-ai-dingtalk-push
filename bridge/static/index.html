@@ -30,19 +30,19 @@
   .chat-item.active { background: #e8f3ff; color: #1559b3; }
   .chat-item .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .chat-item .count { font-size: 12px; color: #86909c; flex: none; }
-  #feed { flex: 1; overflow-y: auto; padding: 20px 28px; }
-  .day { text-align: center; margin: 18px 0 10px; }
-  .day span { font-size: 12px; color: #86909c; background: #eef0f3; border-radius: 12px; padding: 3px 14px; }
-  .msg { background: #fff; border: 1px solid #e4e6eb; border-radius: 10px; padding: 12px 16px; margin-bottom: 10px; }
+  #feed { flex: 1; overflow-y: auto; padding: 10px 18px; }
+  .day { text-align: center; margin: 8px 0 4px; }
+  .day span { font-size: 11px; color: #86909c; background: #eef0f3; border-radius: 12px; padding: 2px 12px; }
+  .msg { background: #fff; border: 1px solid #eef0f3; border-radius: 8px; padding: 5px 10px; margin-bottom: 3px; }
   .msg.new { border-color: #1559b3; animation: flash 1.2s ease-out; }
   @keyframes flash { 0% { background: #e8f3ff; } 100% { background: #fff; } }
-  .msg .meta { font-size: 12px; color: #86909c; margin-bottom: 6px; display: flex; gap: 12px; flex-wrap: wrap; }
+  .msg .meta { font-size: 11px; color: #86909c; margin-bottom: 1px; display: flex; gap: 8px; flex-wrap: wrap; }
   .msg .sender { color: #1559b3; font-weight: 500; }
-  .msg .type { background: #f2f3f5; border-radius: 4px; padding: 1px 7px; }
-  .msg .content { font-size: 14px; line-height: 1.6; white-space: pre-wrap; word-break: break-word; }
+  .msg .type { background: #f2f3f5; border-radius: 4px; padding: 0 6px; }
+  .msg .content { font-size: 13px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
   .empty { text-align: center; color: #86909c; padding: 80px 20px; font-size: 14px; line-height: 2; }
   .empty code { background: #fff; border: 1px solid #e4e6eb; padding: 2px 6px; border-radius: 4px; font-size: 12px; }
-  .loadmore { text-align: center; margin: 12px 0; }
+  .loadmore { text-align: center; margin: 6px 0; }
   .msg .dtag { font-size: 11px; border-radius: 4px; padding: 1px 7px; }
   .dtag.ok { background: #e8f7ec; color: #0a7d38; }
   .dtag.pending { background: #e8f3ff; color: #1559b3; }
@@ -65,7 +65,12 @@
   .modal .check { display: flex; align-items: center; gap: 8px; font-size: 13px; padding: 3px 0; color: #1f2329; }
   .modal .check .cnt { color: #86909c; font-size: 12px; margin-left: auto; }
   .modal .actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 6px; }
-  .wlbox { max-height: 220px; overflow-y: auto; border: 1px solid #e4e6eb; border-radius: 6px; padding: 6px 10px; }
+  .wlbox { max-height: 260px; overflow-y: auto; border: 1px solid #e4e6eb; border-radius: 6px; padding: 6px 10px; }
+  .modal .tag { font-size: 11px; border-radius: 4px; padding: 1px 6px; flex: none; }
+  .tag.uncollected { background: #fff3e8; color: #d25f00; }
+  .tag.collected { background: #e8f7ec; color: #0a7d38; }
+  .modal #wlSearch { width: 100%; font-size: 13px; padding: 6px 10px; border: 1px solid #e4e6eb; border-radius: 6px; outline: none; margin-bottom: 6px; }
+  .modal #wlSearch:focus { border-color: #1559b3; }
 </style>
 </head>
 <body>
@@ -73,15 +78,12 @@
   <h1>微信只读桥</h1>
   <span class="badge" id="status">连接中…</span>
   <span class="badge warn" id="hb" hidden></span>
+  <span class="badge off" id="keyChip" hidden title=""></span>
   <span class="badge off" id="fsChip" hidden></span>
   <button class="mini" id="flushBtn" onclick="flushNow()" hidden>⬆ 立即投递</button>
   <span class="spacer"></span>
   <span class="stat" id="stat">消息 0 · 会话 0</span>
   <button onclick="openSettings()">⚙ 设置</button>
-  <button id="soundBtn" onclick="toggleSound()">🔔 提示音关</button>
-  <button onclick="exportData('json')">导出 JSON</button>
-  <button onclick="exportData('csv')">导出 CSV</button>
-  <button onclick="clearAll()">清空</button>
 </header>
 <div class="toolbar">
   <input type="search" id="q" placeholder="搜索内容 / 发送者…" oninput="onSearch()">
@@ -95,10 +97,27 @@
     <h2>设置</h2>
     <div class="hint">保存即热重载：白名单由采集器每轮拉取生效；familysql 参数立即生效（与 master 管理台同构）。</div>
     <fieldset>
-      <legend>会话白名单（采集过滤）</legend>
-      <div class="hint">不勾选任何会话 = 收全部；勾选后只收勾选的会话。</div>
+      <legend>会话白名单（勾选 = 采集并推送）</legend>
+      <div class="hint">列表为发现到的全部会话（仅会话名与活跃时间，不含消息内容）。勾选的会话持续采集推送；全部不勾 = 收全部。保存即热重载，下一轮生效。</div>
+      <input type="text" id="wlSearch" placeholder="搜索会话名 / wxid…" oninput="wlFilter()">
       <div style="margin-bottom:6px"><button class="mini" onclick="wlAll(true)">全选</button> <button class="mini" onclick="wlAll(false)">清空</button></div>
       <div class="wlbox" id="wlList"></div>
+    </fieldset>
+    <fieldset>
+      <legend>采集节奏</legend>
+      <label>轮询间隔（秒，5-600；保存即热重载，下一轮生效）</label>
+      <input type="number" id="cfgPoll" min="5" max="600">
+      <div class="hint">只读快照采集，不影响微信自身读写；调小更实时、磁盘读取更频繁。下限 5 秒：库有变动时每轮会重建约 30MB 快照，再小会与微信自身写盘抢 I/O。</div>
+    </fieldset>
+    <fieldset>
+      <legend>数据与提醒</legend>
+      <div class="check"><input type="checkbox" id="cfgSound" onchange="onSoundToggle(this.checked)"><span>新消息提示音（默认关闭；勾选立即生效并试响一声）</span></div>
+      <div class="actions" style="justify-content:flex-start;margin-top:8px">
+        <button onclick="exportData('json')">导出 JSON</button>
+        <button onclick="exportData('csv')">导出 CSV</button>
+        <button onclick="clearAll()">清空面板缓存</button>
+      </div>
+      <div class="hint">导出遵循当前筛选条件（会话 / 搜索 / 类型）；清空仅清面板缓存，不影响微信本地数据。</div>
     </fieldset>
     <fieldset>
       <legend>familysql 资料池推送</legend>
@@ -140,12 +159,13 @@ let q = '', qTimer = null;
 let type = '';
 let offset = 0;
 let msgs = [];            // 当前过滤窗口（升序）
-let chatsMap = {};        // user -> {name, count}
+let chatsData = [];       // 全量会话列表（服务端 /api/chats，不随消息筛选变化）
 let typeCounts = {};
 let maxRecv = 0;          // 见过的最大 received_at（增量判定）
 let ackedRecv = 0;        // 用户已确认查看的位置（点击消息区/切会话后推进）
+let lastFeedHtml = '';    // 上一次渲染的消息区 HTML（无变化不重绘，防动画重放）
 let newCount = 0;         // 未确认的新消息数
-let soundOn = localStorage.getItem('bridge_sound') === '1';
+let soundOn = localStorage.getItem('bridge_sound') === '1';  // 默认关闭
 
 const $ = id => document.getElementById(id);
 function authHeaders(extra) {
@@ -172,15 +192,19 @@ function askToken() {
 // ---------- 拉取与渲染 ----------
 async function load() {
   try {
-    const [d, s] = await Promise.all([
+    const [d, s, ch] = await Promise.all([
       api(`/api/messages?limit=${PAGE}&offset=${offset}` +
           `&chat=${encodeURIComponent(chat)}&type=${encodeURIComponent(type)}` +
           (q ? `&q=${encodeURIComponent(q)}` : '')),
       api('/api/stats'),
+      api('/api/chats'),
     ]);
+    chatsData = ch.chats || [];
     const prevMax = maxRecv;
     msgs = d.messages || [];
     maxRecv = msgs.reduce((a, m) => Math.max(a, m.received_at || 0), prevMax);
+    // 首屏（prevMax 为 0）：把已读位置直接推到最新，历史消息不标"新"不闪框
+    if (!prevMax && maxRecv) ackedRecv = maxRecv;
     // 新消息：本轮结果里 received_at 超过上一轮最大值的（首屏不闪烁，不提示音）
     const fresh = prevMax ? msgs.filter(m => (m.received_at || 0) > prevMax).length : 0;
     if (fresh) {
@@ -189,7 +213,7 @@ async function load() {
     }
     document.title = newCount > 0 ? `(${newCount}) 微信只读桥` : '微信只读桥 · 消息面板';
     typeCounts = s.type_counts || {};
-    renderChats(d.total);
+    renderChats();
     renderChips();
     renderStats(s, d.total);
     render();
@@ -203,27 +227,52 @@ async function load() {
   }
 }
 function esc(s) { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
-function fmtTime(ts) { return ts ? new Date(ts * 1000).toLocaleString('zh-CN', {hour12:false}) : ''; }
-function fmtDay(ts) { return ts ? new Date(ts * 1000).toLocaleDateString('zh-CN', {month:'long', day:'numeric', weekday:'short'}) : ''; }
-
-function renderChats(total) {
-  chatsMap = {};
-  for (const m of msgs) {
-    const u = m.user || '(未知)';
-    if (!chatsMap[u]) chatsMap[u] = { name: m.user_name || u, count: 0 };
-    chatsMap[u].count++;
+// 时间格式化带缓存：toLocaleString('zh-CN') 单次约 140µs，500 条消息每轮要调 1000 次
+// （≈140ms/5s）。时间戳 → 字符串是不可变映射，按 ts 缓存后同一条消息只格式化一次。
+const _tCache = new Map(), _dCache = new Map();
+function fmtTime(ts) {
+  if (!ts) return '';
+  let v = _tCache.get(ts);
+  if (v === undefined) {
+    if (_tCache.size > 4000) _tCache.clear();
+    v = new Date(ts * 1000).toLocaleString('zh-CN', {hour12:false});
+    _tCache.set(ts, v);
   }
+  return v;
+}
+function fmtDay(ts) {
+  if (!ts) return '';
+  let v = _dCache.get(ts);
+  if (v === undefined) {
+    if (_dCache.size > 4000) _dCache.clear();
+    v = new Date(ts * 1000).toLocaleDateString('zh-CN', {month:'long', day:'numeric', weekday:'short'});
+    _dCache.set(ts, v);
+  }
+  return v;
+}
+
+let lastChatsHtml = '';   // 侧栏内容签名（无变化不重建 DOM，避免 hover/滚动被打断）
+function renderChats() {
+  // 左侧会话列表固定展示全量会话（服务端按最近活跃倒序），
+  // 不随右侧消息筛选变化——点任何会话都能直接切换，无需先点回「全部」
   const box = $('chats');
+  let totalCollected = 0;
+  const sig = chat + '\u0001' + chatsData.map(c => `${c.chat_id}\u0002${c.name}\u0002${c.count || 0}\u0002${c.collected ? 1 : 0}`).join('\u0003');
+  for (const c of chatsData) totalCollected += c.count || 0;
+  $('all-count').textContent = totalCollected;
+  if (sig === lastChatsHtml) return;   // 会话列表没变化：跳过 DOM 重建
+  lastChatsHtml = sig;
   box.innerHTML = '';
-  const entries = Object.entries(chatsMap).sort((a, b) => b[1].count - a[1].count);
-  for (const [u, c] of entries) {
+  for (const c of chatsData) {
     const el = document.createElement('div');
-    el.className = 'chat-item' + (u === chat ? ' active' : '');
-    el.innerHTML = `<span class="name">${esc(c.name)}</span><span class="count">${c.count}</span>`;
-    el.onclick = () => setChat(u);
+    el.className = 'chat-item' + (c.chat_id === chat ? ' active' : '');
+    const label = c.count ? String(c.count) : (c.collected ? '' : '·');
+    el.innerHTML = `<span class="name">${esc(c.name)}</span>` +
+      `<span class="count" ${c.collected ? '' : 'style="color:#c9ccd4"'}>${esc(label)}</span>`;
+    el.title = `${c.name}（${c.chat_id}）` + (c.collected ? '' : ' · 未采集，去设置勾选');
+    el.onclick = () => setChat(c.chat_id);
     box.appendChild(el);
   }
-  $('all-count').textContent = total;
 }
 function renderChips() {
   const box = $('typeChips');
@@ -239,14 +288,52 @@ function renderChips() {
     box.appendChild(el);
   }
 }
+// 心跳倒计时：anchor = 采集器最近一次上报（服务端时间戳），poll = 当前轮询间隔
+let hbAnchor = 0, hbPoll = 30, hbSkew = 0;
+
+function renderHb() {
+  const hb = $('hb');
+  hb.hidden = false;
+  if (!hbAnchor) { hb.className = 'badge off'; hb.textContent = '采集器暂无心跳'; return; }
+  const now = Date.now() / 1000 + hbSkew;
+  const elapsed = now - hbAnchor;
+  const remain = hbPoll - elapsed;
+  if (remain >= -2) {
+    // 正常：距离下一次上报还有几秒（采集器每 poll 秒必报一次，不依赖有没有新消息）
+    hb.className = 'badge';
+    hb.textContent = `下一次采集 ${Math.max(0, Math.ceil(remain))}s`;
+  } else if (elapsed <= Math.max(120, hbPoll * 2 + 30)) {
+    // 略超时：一轮拉取本来就要几秒（解密快照 1s 起），稍等即可
+    hb.className = 'badge warn';
+    hb.textContent = `采集延迟 ${Math.floor(elapsed - hbPoll)}s`;
+  } else {
+    hb.className = 'badge warn';
+    hb.textContent = `采集器心跳 ${Math.floor(elapsed / 60)} 分钟前（可能离线）`;
+  }
+  hb.title = `上次上报：${fmtTime(Math.floor(hbAnchor))}\n采集间隔：${hbPoll}s\n` +
+    '采集器每轮都会上报状态（与有没有新消息无关），所以正常情况下这里始终是倒计时。';
+}
+
 function renderStats(s, windowTotal) {
   $('stat').textContent = `消息 ${s.total} · 会话 ${s.chats} · 保留上限 ${s.max_messages}`;
   $('filterInfo').textContent = `当前窗口 ${windowTotal} 条${offset ? `（往前翻 ${offset} 条）` : ''}`;
-  const hb = $('hb');
-  if (!s.last_ingest_at) { hb.hidden = false; hb.textContent = '采集器暂无推送记录'; return; }
-  const age = s.server_now - s.last_ingest_at;
-  if (age > 120) { hb.hidden = false; hb.textContent = `采集器心跳 ${Math.floor(age / 60)} 分钟前`; }
-  else { hb.hidden = false; hb.className = 'badge'; hb.textContent = `采集器心跳 ${age}s 前`; }
+  // 用服务端时间校准本地时钟，避免浏览器/主机时差把倒计时算歪
+  hbSkew = (s.server_now || 0) - Date.now() / 1000;
+  hbPoll = s.poll_interval || 30;
+  hbAnchor = s.last_seen_at || s.last_ingest_at || 0;
+  renderHb();
+  // 密钥读取统计（正常运行恒为 1；持续增长 = 密钥缓存异常，需要关注）
+  const kc = $('keyChip');
+  if (s.key_reads == null) { kc.hidden = true; }
+  else {
+    kc.hidden = false;
+    kc.className = 'badge off';
+    const lr = s.last_key_read_at ? fmtTime(s.last_key_read_at) : '';
+    kc.textContent = `密钥读取 ${s.key_reads} 次` + (lr ? ` · 最近 ${lr}` : '');
+    kc.title = (s.collector_started_at ? `采集器本次启动：${fmtTime(s.collector_started_at)}\n` : '') +
+      '密钥提取 = 从微信进程内存被动读取（只读）。首次提取后加密缓存本地，' +
+      '正常情况下不再读内存；此数持续增长说明密钥缓存异常。';
+  }
   // familysql 投递链路状态（与 master 管理台同语义）
   const fsChip = $('fsChip'), flushBtn = $('flushBtn');
   if (s.fs_configured) {
@@ -271,13 +358,15 @@ function deliveryTag(m) {
 function render() {
   const feed = $('feed');
   if (!msgs.length) {
+    lastFeedHtml = '';
     feed.innerHTML = `<div class="empty">暂无消息<br>等待宿主机采集器推送，或运行 <code>python host_collector.py --once</code><br>也可调整搜索 / 类型 / 会话筛选条件</div>`;
     return;
   }
-  const asc = msgs.slice().reverse(); // API 返回旧→新
-  let html = `<div class="loadmore"><button onclick="loadOlder()">加载更早</button></div>`;
+  // API 返回新→旧：新的最前，旧的在后；「加载更早」按钮在底部
+  const wasTop = feed.scrollTop < 40;
+  let html = '';
   let day = '';
-  for (const m of asc) {
+  for (const m of msgs) {
     const d = fmtDay(m.create_time || m.received_at);
     if (d !== day) { day = d; html += `<div class="day"><span>${esc(d)}</span></div>`; }
     const isNew = (m.received_at || 0) > ackedRecv;
@@ -286,8 +375,14 @@ function render() {
       <div class="content">${esc(m.content || '')}</div>
     </div>`;
   }
+  html += `<div class="loadmore"><button onclick="loadOlder()">加载更早</button></div>`;
+  // 内容无变化不重绘：避免每 5 秒自动刷新重建 DOM，导致"新消息"动画反复重放
+  if (html === lastFeedHtml) return;
+  lastFeedHtml = html;
   feed.innerHTML = html;
-  feed.scrollTop = feed.scrollHeight;
+  // 有新消息且用户停留在顶部时，跳到最顶上看新消息；否则保持阅读位置
+  if (newCount > 0 && wasTop) feed.scrollTop = 0;
+  else feed.scrollTop = Math.min(feed.scrollTop, Math.max(0, feed.scrollHeight - feed.clientHeight));
 }
 function setChat(u) { chat = u; offset = 0; ackNew(); load(); }
 function onSearch() {
@@ -301,12 +396,10 @@ function ackNew() {
   document.title = '微信只读桥 · 消息面板';
   document.querySelectorAll('.msg.new').forEach(el => el.classList.remove('new'));
 }
-function toggleSound() {
-  soundOn = !soundOn;
-  localStorage.setItem('bridge_sound', soundOn ? '1' : '0');
-  $('soundBtn').textContent = soundOn ? '🔔 提示音开' : '🔕 提示音关';
-  $('soundBtn').className = soundOn ? 'on' : '';
-  if (soundOn) beep();
+function onSoundToggle(v) {
+  soundOn = v;
+  localStorage.setItem('bridge_sound', v ? '1' : '0');
+  if (v) beep();
 }
 function beep() {
   try {
@@ -360,14 +453,30 @@ async function openSettings() {
     const wlSet = new Set(ch.filter_all ? [] : (ch.whitelist || []));
     const box = $('wlList');
     box.innerHTML = '';
+    const now = Math.floor(Date.now() / 1000);
     for (const c of (ch.chats || [])) {
       const checked = !ch.filter_all && wlSet.has(c.chat_id);
+      const tag = c.collected
+        ? `<span class="tag collected">已采集</span>`
+        : `<span class="tag uncollected">未采集</span>`;
+      const extra = [];
+      if (c.count) extra.push(c.count + ' 条');
+      if (c.last_time) {
+        const ago = now - c.last_time;
+        extra.push(ago < 3600 ? Math.max(1, Math.floor(ago / 60)) + ' 分钟前活跃'
+                              : Math.floor(ago / 3600) + ' 小时前活跃');
+      }
       const el = document.createElement('label');
       el.className = 'check';
       el.innerHTML = `<input type="checkbox" value="${esc(c.chat_id)}"${checked ? ' checked' : ''}>` +
-        `<span>${esc(c.name)}</span><span class="cnt">${esc(c.chat_id)}${c.count ? ' · ' + c.count + ' 条' : ''}</span>`;
+        `<span>${esc(c.name)}</span>${tag}` +
+        `<span class="cnt">${esc(c.chat_id)}${extra.length ? ' · ' + esc(extra.join(' · ')) : ''}</span>`;
       box.appendChild(el);
     }
+    $('wlSearch').value = '';
+    wlFilter();
+    $('cfgPoll').value = cfg.poll_interval ?? 30;
+    $('cfgSound').checked = soundOn;
     $('cfgFsEnabled').checked = !!cfg.familysql_enabled;
     $('cfgFsUrl').value = cfg.familysql_url || '';
     $('cfgFsToken').value = '';
@@ -382,10 +491,17 @@ async function openSettings() {
   } catch (e) { toast('打开设置失败: ' + e.message, false); }
 }
 function closeSettings() { $('settings').hidden = true; }
+function wlFilter() {
+  const kw = ($('wlSearch').value || '').trim().toLowerCase();
+  document.querySelectorAll('#wlList .check').forEach(el => {
+    el.style.display = (!kw || el.textContent.toLowerCase().includes(kw)) ? '' : 'none';
+  });
+}
 function wlAll(v) { document.querySelectorAll('#wlList input').forEach(el => el.checked = v); }
 async function saveSettings() {
   const body = {
     whitelist: [...document.querySelectorAll('#wlList input:checked')].map(el => el.value),
+    poll_interval: parseInt($('cfgPoll').value, 10) || 30,
     familysql_enabled: $('cfgFsEnabled').checked,
     familysql_url: $('cfgFsUrl').value.trim(),
     inbox_batch_size: parseInt($('cfgBatch').value, 10) || 20,
@@ -419,14 +535,14 @@ async function flushNow() {
 }
 // ---------- 启动 ----------
 (async function boot() {
-  $('soundBtn').textContent = soundOn ? '🔔 提示音开' : '🔕 提示音关';
-  $('soundBtn').className = soundOn ? 'on' : '';
   try {
     const h = await (await fetch('/api/health')).json();
     if (h.auth_required && !token) askToken();
   } catch (e) {}
   load();
   setInterval(() => { if (!document.hidden) load(); }, POLL_MS);
+  // 心跳倒计时每秒走一格（只在页面可见时刷新，后台标签页不消耗 CPU）
+  setInterval(() => { if (!document.hidden) renderHb(); }, 1000);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) load(); });
   document.addEventListener('keydown', e => { if (e.key === 'Escape') closeSettings(); });
   $('settings').addEventListener('click', e => { if (e.target === $('settings')) closeSettings(); });

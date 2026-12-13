@@ -21,6 +21,16 @@
   COLLECT_CHATS        会话白名单，逗号分隔 username（留空 = 全部会话）
   FULL_SWEEP_EVERY     每 N 轮做一次全量扫描（预筛关闭窗口，默认 30；1 = 每轮全量）
   NICK_REFRESH_EVERY   每 N 轮刷新一次昵称映射（默认 30）
+  SESSION_DISCOVERY    会话发现开关（默认开；0 = 不向桥上报会话元数据）
+  WAL_MERGE_FIX        快照 WAL 合并修正（默认开；0 = 用库里原始实现）
+
+WAL 合并修正（默认开）：包里 `_merge_wal()` 会改写 page 1 的「数据库页数」字段，
+而 WCDB 故意不维护该字段（message_0.db 写的是 24，文件实际 7680 页），改了会让
+SQLite 全库校验失败 → 被判定「WAL 合并失败」→ 退回仅主库快照（缺最新消息）。
+修正后不再改写该字段，并按需重试失败快照，详见 collector/wal_snapshot_fix.py。
+
+会话发现：每轮把全部会话的元数据（会话 ID / 昵称 / 最近活跃时间）上报给桥，
+供面板「设置 → 会话白名单」勾选新增采集。只含元数据，不含任何消息内容。
 """
 from __future__ import annotations
 
@@ -47,6 +57,15 @@ FULL_SWEEP_EVERY = max(1, int(os.getenv("FULL_SWEEP_EVERY", "30")))
 NICK_REFRESH_EVERY = max(1, int(os.getenv("NICK_REFRESH_EVERY", "30")))
 # 白名单：为空集合表示监听全部会话
 ALLOW_CHATS = {c.strip() for c in os.getenv("COLLECT_CHATS", "").split(",") if c.strip()}
+# 会话发现（默认开）：上报全部会话元数据给桥，面板即可勾选未采集的会话
+SESSION_DISCOVERY = os.getenv("SESSION_DISCOVERY", "1").strip().lower() not in ("0", "false", "off")
+# 快照 WAL 合并修正（默认开）：不加这层的话，微信在后台时常「几轮都收不到新消息」
+WAL_MERGE_FIX = os.getenv("WAL_MERGE_FIX", "1").strip().lower() not in ("0", "false", "off")
+
+# 采集器运行状态（真心跳 + 密钥读取统计，随每轮上报给桥）
+_STARTED_AT = int(time.time())       # 进程启动时间
+_KEY_READ_COUNT = 0                  # 密钥提取累计次数（= WeChatDB 构建次数）
+_KEY_LAST_AT = 0                     # 最近一次密钥提取时间戳
 
 # ---------------------------------------------------------------------------
 # 红线 2：运行时 import 审计钩子（必须在加载 wechatauto 之前安装）
@@ -123,7 +142,13 @@ def build_db():
     所有模块。普通 `import wechatauto.db` 会先执行 __init__.py，导致写能力
     模块被加载——虽然不调用，但不满足"禁止涉及"的红线。这里用 importlib
     构造空包壳，只加载 db.py 实际依赖的两个子模块。
+
+    每次构建 = 一次密钥提取尝试（缓存 → 内存被动扫描，只读不注入），
+    记入 _KEY_READ_COUNT / _KEY_LAST_AT 供面板统计展示。
     """
+    global _KEY_READ_COUNT, _KEY_LAST_AT
+    _KEY_READ_COUNT += 1
+    _KEY_LAST_AT = int(time.time())
     import importlib.util
     import types
 
@@ -154,6 +179,15 @@ def build_db():
     print("[info] 已加载只读模块: wechatauto.logger, wechatauto.db")
     print("[info] 未加载: wx / guia / moment / media / auto_download / recall 等写与界面模块")
 
+    # 快照 WAL 合并修正：只替换 _merge_wal（纯读侧，只作用于我们自己的解密副本）
+    if WAL_MERGE_FIX:
+        try:
+            import wal_snapshot_fix
+            info = wal_snapshot_fix.install(db_mod)
+            print(f"[pass] WAL 快照修正已安装（不改 page1 页数头）: {info}")
+        except Exception as e:
+            print(f"[warn] WAL 快照修正安装失败，继续用库原始逻辑: {e}", file=sys.stderr)
+
     db_dir = os.getenv("WECHAT_DB_DIR", "").strip() or None
     try:
         return db_mod.WeChatDB(db_dir=db_dir) if db_dir else db_mod.WeChatDB()
@@ -170,6 +204,8 @@ def build_db():
 # ---------------------------------------------------------------------------
 _nick_map: dict[str, str] = {}
 _self_wxid: str = ""
+_last_sessions_meta: list[dict[str, Any]] = []  # 上一轮全量会话快照（会话发现用）
+_nick_poll = 0
 
 
 def refresh_nick_map(db, sessions: list[dict[str, Any]]) -> None:
@@ -210,14 +246,25 @@ def collect_once(db, state: dict[str, Any], *, full_sweep: bool,
     seq_map: dict[str, int] = state.setdefault("seq", {})
     sess_time: dict[str, Any] = state.setdefault("session_last_time", {})
 
+    global _nick_poll, _last_sessions_meta
+    _nick_poll += 1
     sessions = db.get_sessions(limit=500)
+    # 昵称映射按 NICK_REFRESH_EVERY 轮刷新（首轮必刷）：覆盖全部会话，
+    # 供消息 user_name 解析与会话发现展示昵称
+    if _nick_poll % NICK_REFRESH_EVERY == 1:
+        try:
+            refresh_nick_map(db, sessions)
+        except Exception:
+            pass  # 昵称失败不影响采集，user_name 退回会话 ID
+    meta: list[dict[str, Any]] = []
     for s in sessions:
         user = s.get("user") or s.get("username") or s.get("wxid") or ""
         if not user:
             continue
+        last_time = s.get("last_time") or 0
+        meta.append({"user": user, "name": _nick_map.get(user, user), "last_time": last_time})
         if wl and user not in wl:
             continue
-        last_time = s.get("last_time") or 0
         if not full_sweep and last_time and sess_time.get(user) == last_time:
             continue  # 会话无动静，跳过消息查询
         since = int(seq_map.get(user, 0))
@@ -238,7 +285,11 @@ def collect_once(db, state: dict[str, Any], *, full_sweep: bool,
             seq = int(m.get("sort_seq", 0))
             if seq > seq_map.get(user, 0):
                 seq_map[user] = seq
-        sess_time[user] = last_time
+        # 突发积压：单批拉满说明该会话可能还有没取完的消息。此时不更新预筛水位
+        # （sess_time），下一轮会继续查它，而不是等到每 30 轮的全量扫描。
+        if len(msgs) < BATCH_LIMIT:
+            sess_time[user] = last_time
+    _last_sessions_meta = meta
     return out
 
 
@@ -261,7 +312,8 @@ def push(messages: list[dict[str, Any]]) -> bool:
 
 def run_loop(db, state: dict[str, Any], deliver, *,
              dry_run: bool = False, once: bool = False,
-             force_full: bool = False, config_fn=None) -> None:
+             force_full: bool = False, config_fn=None,
+             sessions_fn=None) -> None:
     """采集主循环（可复用：HTTP 推送模式与一体化直存模式共用）。
 
     deliver(msgs) -> bool：交付函数。HTTP 模式传 push()，一体化模式传
@@ -269,6 +321,10 @@ def run_loop(db, state: dict[str, Any], deliver, *,
 
     config_fn() -> dict|None：每轮向桥拉取运行配置（面板 /api/config 可改
     会话白名单，保存即热重载）；拉取失败沿用 COLLECT_CHATS 环境变量。
+
+    sessions_fn(meta, status) -> None：每轮上报会话元数据（会话发现，供面板
+    勾选白名单）+ 采集器运行状态（真心跳、密钥提取统计）；失败仅告警，
+    不影响消息采集。SESSION_DISCOVERY=0 可整体关闭。
 
     失败策略（不静默）：
     - 普通异常：每轮打印完整错误，固定间隔重试；
@@ -282,6 +338,7 @@ def run_loop(db, state: dict[str, Any], deliver, *,
     while True:
         poll += 1
         delay = POLL_INTERVAL
+        before = None   # 本轮水位快照：未成功提交前一律可回滚
         try:
             full_sweep = force_full or (poll % FULL_SWEEP_EVERY == 0)
             wl = None
@@ -289,13 +346,48 @@ def run_loop(db, state: dict[str, Any], deliver, *,
                 try:
                     cfg = config_fn() or {}
                     wl = cfg.get("whitelist")
+                    # 轮询间隔热重载（面板可调，5-600）；无效值沿用环境变量
+                    # 下限 5 秒是安全边界：库有变动时每轮要重建约 30MB 快照，
+                    # 再小会与微信自身写盘抢 I/O
+                    try:
+                        pi = int(cfg.get("poll_interval") or 0)
+                        if 5 <= pi <= 600:
+                            delay = pi
+                    except (TypeError, ValueError):
+                        pass
                 except Exception:
                     wl = None  # 配置拉取失败 → 沿用环境变量白名单，不打断采集
             # 快照：collect_once 会就地推进水位，推送失败 / dry-run 时整体回滚，
             # 保证「不丢消息」语义——成功才提交，失败下轮重推
             before = copy.deepcopy(state)
+            # 上次若有快照「WAL 合并失败」，清掉其 WAL 签名让本轮重试合并。
+            # 不清的话库会认为 WAL 没变、一直复用缺最新消息的旧快照（本次实测的
+            # 「微信在后台时几轮收不到」就是这个）；每 3 轮重试一次，避免持续失败时空转。
+            if WAL_MERGE_FIX and poll % 3 == 1:
+                try:
+                    import wal_snapshot_fix
+                    n_fix = wal_snapshot_fix.reset_failed_stamps(db.workdir)
+                    if n_fix:
+                        print(f"[info] 重试 {n_fix} 个上次合并失败的快照", flush=True)
+                except Exception:
+                    pass
             msgs = collect_once(db, state, full_sweep=full_sweep, whitelist=wl)
             consec_key_fail = 0
+            # 真心跳 + 会话发现：每轮上报运行状态与全量会话元数据（无消息内容），
+            # 失败不打断采集
+            if sessions_fn is not None:
+                status = {
+                    "pid": os.getpid(),
+                    "started_at": _STARTED_AT,
+                    "key_reads": _KEY_READ_COUNT,
+                    "last_key_read_at": _KEY_LAST_AT,
+                    "round": poll,
+                }
+                try:
+                    sessions_fn(_last_sessions_meta, status)
+                except Exception as e:
+                    print(f"[warn] 采集器状态/会话元数据上报失败（不影响消息采集）: {e}",
+                          file=sys.stderr)
             if msgs:
                 print(f"[info] 拉取 {len(msgs)} 条新消息")
                 if dry_run:
@@ -303,18 +395,31 @@ def run_loop(db, state: dict[str, Any], deliver, *,
                         print(json.dumps(m, ensure_ascii=False))
                     state.clear()
                     state.update(before)  # dry-run 不落盘：磁盘水位不变，--once 可重推同一批
-                elif deliver(msgs):
-                    save_state(state)     # 只有交付成功才提交水位
                 else:
-                    state.clear()
-                    state.update(before)
-                    print("[warn] 推送失败，水位已回滚，下轮重推", file=sys.stderr)
+                    # 交付可能「返回 False」也可能「抛异常」（磁盘满、写库失败、连接中断）。
+                    # 两种都必须回滚水位——否则 seq 已推进、消息永久补不回来。
+                    ok = False
+                    try:
+                        ok = bool(deliver(msgs))
+                    except Exception as de:
+                        print(f"[error] 交付异常: {de}", file=sys.stderr)
+                    if ok:
+                        save_state(state)     # 只有交付成功才提交水位
+                    else:
+                        state.clear()
+                        state.update(before)
+                        print("[warn] 推送失败，水位已回滚，下轮重推", file=sys.stderr)
             elif not once:
                 print("[info] 无新消息", flush=True)
         except KeyboardInterrupt:
             print("\n[info] 已停止")
             break
         except Exception as e:
+            # 本轮无论在哪一步炸掉，内存里的水位都可能已被就地推进（collect_once
+            # 边读边推进）；未提交就回滚，否则这些消息下轮会被水位跳过、永远补不回。
+            if before is not None:
+                state.clear()
+                state.update(before)
             msg = str(e)
             key_missing = ("无可用密钥" in msg) or ("未检测到 Weixin.exe" in msg)
             if key_missing:
@@ -351,6 +456,19 @@ def _config_fetcher():
         return None
 
 
+def push_sessions(sessions: list[dict[str, Any]], status: dict[str, Any] | None = None) -> None:
+    """HTTP 模式：上报会话元数据 + 运行状态给桥 /api/sessions。"""
+    if requests is None:
+        return
+    headers = {"Content-Type": "application/json"}
+    if BRIDGE_TOKEN:
+        headers["Authorization"] = f"Bearer {BRIDGE_TOKEN}"
+    r = requests.post(f"{BRIDGE_URL}/api/sessions",
+                      json={"sessions": sessions, "status": status or {}},
+                      headers=headers, timeout=10)
+    r.raise_for_status()
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="微信只读采集器（仅 DB 读取）")
     ap.add_argument("--once", action="store_true", help="只拉取一次后退出")
@@ -371,6 +489,7 @@ def main() -> None:
     db = build_db()
     assert_readonly_modules()
     run_loop(db, state, deliver=push, config_fn=_config_fetcher,
+             sessions_fn=push_sessions if SESSION_DISCOVERY else None,
              dry_run=args.dry_run, once=args.once, force_full=args.force_full)
 
 
