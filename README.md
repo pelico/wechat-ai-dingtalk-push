@@ -65,7 +65,7 @@ BRIDGE_TOKEN=$(python -c "import secrets;print(secrets.token_urlsafe(32))") dock
 | `WECHAT_DB_DIR` | 自动探测 | `xwechat_files` 根目录 |
 | `WECHAT_ACCOUNT` | 空（自动） | 账号目录名。**多账号机器必须指定**：不指定时按「最近修改的 .db」挑，读失败还会静默切账号 |
 | `MSG_ROW_FIX` | `1` | 补回 `server_id`（`source_id` 优先用 `srv-` 前缀）；`0` 关闭 |
-| `SEED_ON_FIRST_RUN` | `1` | 无水位的会话以「当前最新」为起点，**不回灌历史**；`0` = 旧行为（从最老的消息追到最新） |
+| `SEED_ON_FIRST_RUN` | `1` | 无水位的会话以「当前最新」为起点，**不回灌历史**（种子当场落盘，只种一次；`0` = 旧行为，从最老的消息追到最新） |
 | `BRIDGE_PERSIST` | `1` | `0` = 聊天记录只留内存，不写 `messages.json`（重启即清空） |
 | `BRIDGE_TOKEN_DISABLE` | 空 | `1` = 关闭「非回环监听时自动生成 token」的保护（知情项） |
 

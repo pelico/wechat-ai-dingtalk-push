@@ -89,6 +89,15 @@ def _demo_messages() -> list[dict]:
 
 
 def main() -> None:
+    # 日志重定向到文件时（nohup / Start-Process -Redirect*）强制 UTF-8：
+    # 否则 Windows 用 cp936 写、编辑器按 UTF-8 读，中文全是乱码。
+    # 只在非终端时改，避免反过来把控制台（代码页 936）刷成乱码。
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if not stream.isatty():
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
     ap = argparse.ArgumentParser(description="微信只读桥 · 一体化模式（采集 + Web 单进程）")
     ap.add_argument("--once", action="store_true", help="只拉取一次后退出（Web 服务随之结束）")
     ap.add_argument("--dry-run", action="store_true", help="只打印到 stdout，不入库、不推进水位")

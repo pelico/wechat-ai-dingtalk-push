@@ -80,6 +80,8 @@ MSG_ROW_FIX = os.getenv("MSG_ROW_FIX", "1").strip().lower() not in ("0", "false"
 _STARTED_AT = int(time.time())       # 进程启动时间
 _KEY_READ_COUNT = 0                  # 密钥提取累计次数（= WeChatDB 构建次数）
 _KEY_LAST_AT = 0                     # 最近一次密钥提取时间戳
+# 本轮种过水位的会话：种完必须落盘，否则下次启动会重种 = 把停机期间的新消息跳过
+_SEEDED: set[str] = set()
 
 # ---------------------------------------------------------------------------
 # 红线 2：运行时 import 审计钩子（必须在加载 wechatauto 之前安装）
@@ -366,6 +368,7 @@ def collect_once(db, state: dict[str, Any], *, full_sweep: bool,
                 if base:
                     seq_map[user] = base
                     since = base
+                    _SEEDED.add(user)
                     print(f"[info] 会话 {user} 无水位，以当前最新 sort_seq={base} 为起点"
                           f"（不回灌历史；SEED_ON_FIRST_RUN=0 可关）", flush=True)
             except Exception as e:
@@ -555,10 +558,18 @@ def run_loop(db, state: dict[str, Any], deliver, *,
                         print(f"[error] 交付异常: {de}", file=sys.stderr)
                     if ok:
                         save_state(state)     # 只有交付成功才提交水位
+                        _SEEDED.clear()
                     else:
                         state.clear()
                         state.update(before)
                         print("[warn] 推送失败，水位已回滚，下轮重推", file=sys.stderr)
+            elif _SEEDED and not dry_run:
+                # 本轮只种了水位、没有新消息：种子本身也要落盘。
+                # 否则每次启动都是「无水位」→ 重种到当时最新 → 停机期间的新消息被永久跳过，
+                # SEED_ON_FIRST_RUN 从「只种一次」退化成「每次启动都重置」。
+                save_state(state)
+                _SEEDED.clear()
+                print("[info] 水位种子已落盘（本轮无新消息）", flush=True)
             elif not once:
                 print("[info] 无新消息", flush=True)
         except KeyboardInterrupt:
