@@ -358,18 +358,23 @@ function renderStats(s, windowTotal) {
   const fsChip = $('fsChip'), flushBtn = $('flushBtn');
   if (s.fs_configured) {
     fsChip.hidden = false; fsChip.className = 'badge';
+    // 「失败/待重投」按消息当前状态数（fs_failed_msgs / fs_queued）：
+    // s.fs_failed 是累计尝试失败次数，重投成功也不回退，只放在 title 里做诊断
     let text = `familysql 已入池 ${s.fs_delivered || 0}`
       + (s.fs_duplicated ? ` · 重复 ${s.fs_duplicated}` : '')
       + (s.fs_invalid ? ` · 无效 ${s.fs_invalid}` : '')
-      + (s.fs_failed ? ` · 失败 ${s.fs_failed}` : '');
+      + (s.fs_queued ? ` · 待重投 ${s.fs_queued}` : '')
+      + (s.fs_failed_msgs ? ` · 失败 ${s.fs_failed_msgs}` : '');
     // 配了分流时补一段分端明细（默认端不显示，免得单端场景变啰嗦）
     const bt = s.fs_by_target || {};
     const bk = Object.keys(bt);
     if (bk.length > 1 || (bk.length === 1 && bk[0] !== '默认')) {
       text += '（' + bk.map(k => `${k} ${bt[k].delivered || 0}`).join(' · ') + '）';
-      fsChip.title = bk.map(k => `${k}：投递 ${bt[k].delivered || 0}，失败 ${bt[k].failed || 0}，重复 ${bt[k].duplicated || 0}`).join('\n');
+      fsChip.title = bk.map(k => `${k}：投递 ${bt[k].delivered || 0}，尝试失败 ${bt[k].failed || 0}，重复 ${bt[k].duplicated || 0}`).join('\n');
     } else {
-      fsChip.title = '';
+      fsChip.title = s.fs_failed
+        ? `累计投递尝试失败 ${s.fs_failed} 次（重试成功后已补投，不回退，仅作诊断）`
+        : '';
     }
     fsChip.textContent = text;
   } else {

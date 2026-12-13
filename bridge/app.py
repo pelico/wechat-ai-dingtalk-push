@@ -448,6 +448,12 @@ def stats(authorization: str | None = Header(default=None)) -> dict[str, Any]:
         last = _last_ingest_at
         pending = sum(1 for m in items
                       if (m.get("delivery") or {}).get("familysql") in ("pending", "queued"))
+        # 面板「失败」必须按消息当前状态数出来，不能直接用 pusher 的 attempts 计数：
+        # 投递失败时 attempts += 1 并把消息标 queued，重投成功后再把消息改成 ok，
+        # attempts 却永不回退 —— 于是「失败 1」会永远挂在那里，而列表里一条失败都没有。
+        _ds = [(m.get("delivery") or {}).get("familysql") for m in items]
+        fs_queued_msgs = sum(1 for d in _ds if d == "queued")
+        fs_failed_msgs = sum(1 for d in _ds if d == "failed")
     cfg = fs.load_config(DATA_DIR)   # 面板倒计时需要知道当前轮询间隔
     return {
         "total": len(items),
@@ -472,7 +478,11 @@ def stats(authorization: str | None = Header(default=None)) -> dict[str, Any]:
         "fs_duplicated": fs_pusher.stats["duplicated"],
         "fs_invalid": fs_pusher.stats["invalid"],
         "fs_bad_lines": fs_pusher.stats["bad_lines"],
+        # fs_failed 是「累计投递尝试失败次数」，重投成功也不会减少，仅供诊断；
+        # 面板上的「失败/待重投」用下面两个按消息状态数出来的值。
         "fs_failed": fs_pusher.stats["failed"],
+        "fs_failed_msgs": fs_failed_msgs,
+        "fs_queued": fs_queued_msgs,
         "fs_received": fs_pusher.stats["received"],
         "fs_last_error": fs_pusher.last_error[:200],
         # 分端计数（键是端显示名：「默认」/ 用户起的名字）
