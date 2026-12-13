@@ -236,6 +236,23 @@ def build_db():
             f"[error] 指定账号 {WECHAT_ACCOUNT} 未生效（库实际选中 {actual}）。\n"
             f"请确认 {WECHAT_ACCOUNT} 目录下有 db_storage，且该账号已登录。"
         )
+    if WECHAT_ACCOUNT:
+        # 目录名写错也要挡住：库对不存在的账号名不报错，只是「零个库文件」——
+        # 上面那条校验会原样通过，采集器看起来在跑（心跳正常），却永远收不到消息。
+        acct_dir = str(getattr(db, "account_dir", "") or "")
+        reason = ("目录不存在" if not os.path.isdir(acct_dir)
+                  else "目录下没有数据库文件" if not getattr(db, "_db_files", None) else "")
+        if reason:
+            try:
+                known = [os.path.basename(p) for p in db_mod._find_account_dirs(db.db_dir)]
+            except Exception:
+                known = []
+            raise SystemExit(
+                f"[error] 指定的账号目录 {WECHAT_ACCOUNT} {reason}。\n"
+                f"路径：{acct_dir}\n"
+                f"本机的账号目录：{'、'.join(known) or '（未发现）'}\n"
+                "请核对 account.txt / WECHAT_ACCOUNT 里的目录名（注意结尾的 4 位后缀）。"
+            )
     print(f"[info] 采集账号: {actual}" + ("（WECHAT_ACCOUNT 指定）" if WECHAT_ACCOUNT else "（自动选择）"))
     if not WECHAT_ACCOUNT:
         # 没固定账号：把本机的账号目录列出来。只有一个时自动选择是可靠的；有多个时
