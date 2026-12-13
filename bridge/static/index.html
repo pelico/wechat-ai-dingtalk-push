@@ -40,6 +40,8 @@
   .msg .sender { color: #1559b3; font-weight: 500; }
   .msg .type { background: #f2f3f5; border-radius: 4px; padding: 0 6px; }
   .msg .content { font-size: 13px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
+  /* 图片/语音等媒体没有正文，只显示类型 + 元数据摘要；原始 XML 挂在 title 上 */
+  .msg .content .media { color: #86909c; }
   .empty { text-align: center; color: #86909c; padding: 80px 20px; font-size: 14px; line-height: 2; }
   .empty code { background: #fff; border: 1px solid #e4e6eb; padding: 2px 6px; border-radius: 4px; font-size: 12px; }
   .loadmore { text-align: center; margin: 6px 0; }
@@ -393,6 +395,52 @@ function deliveryTag(m) {
   const tip = (m.delivery || {}).detail || '';
   return `<span class="dtag ${cls}" title="${esc(tip)}">${map[d] || esc(d)}</span>`;
 }
+// 图片/语音/视频在微信库里本来就没有正文，只有一段元数据 XML。
+// 面板按「类型 + 元数据」显示摘要（[语音 2.4″] / [图片 201×358 · 391KB]），
+// 原始 XML 挂在 title 上悬停可看；导出 CSV 仍走未加工原文，不受影响。
+function attrOf(raw, name) {
+  const m = raw.match(new RegExp('\\b' + name + '="([^"]*)"'));
+  return m ? m[1] : '';
+}
+function fmtSize(n) {
+  if (!n) return '';
+  if (n >= 1048576) return (n / 1048576).toFixed(1) + 'MB';
+  if (n >= 1024) return Math.round(n / 1024) + 'KB';
+  return n + 'B';
+}
+function xmlTitle(raw) {
+  const m = raw.match(/<title>([\s\S]*?)<\/title>/i);
+  return m ? m[1].replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1').trim() : '';
+}
+function fmtContent(m) {
+  const raw = String(m.content || '');
+  const t = String(m.type || '');
+  const mk = (s) => ({ html: `<span class="media">${esc(s)}</span>`, title: raw });
+  if (t === '语音') {
+    const ms = parseInt(attrOf(raw, 'voicelength'), 10) || 0;
+    if (!ms) return mk('[语音]');
+    return mk(`[语音 ${ms >= 1000 ? (ms / 1000).toFixed(ms % 1000 ? 1 : 0) : ms}″]`);
+  }
+  if (t === '图片') {
+    const w = attrOf(raw, 'cdnthumbwidth') || attrOf(raw, 'cdnhdwidth');
+    const h = attrOf(raw, 'cdnthumbheight') || attrOf(raw, 'cdnhdheight');
+    const sz = fmtSize(parseInt(attrOf(raw, 'length'), 10) || 0);
+    return mk(`[图片${w && h ? ' ' + w + '×' + h : ''}${sz ? ' · ' + sz : ''}]`);
+  }
+  if (t === '视频' || t === '视频号') {
+    const pl = parseInt(attrOf(raw, 'playlength'), 10) || 0;
+    return mk(`[视频${pl ? ' ' + pl + '″' : ''}]`);
+  }
+  if (t === '表情' || t === '表情包' || t === '动画表情') return mk('[表情]');
+  // 其余类型若是 XML（引用/链接/文件/小程序…），优先取 <title> 里的正文，
+  // 取不到才退化成 [类型]——整段 XML 铺在列表里既看不清也没意义
+  if (/^\s*(<\?xml[^>]*>\s*)?<(msg|appmsg)\b/i.test(raw)) {
+    const title = xmlTitle(raw);
+    if (title) return { html: esc(title), title: raw };
+    return mk(`[${t || '消息'}]`);
+  }
+  return { html: esc(raw), title: '' };
+}
 function render() {
   const feed = $('feed');
   if (!msgs.length) {
@@ -408,9 +456,10 @@ function render() {
     const d = fmtDay(m.create_time || m.received_at);
     if (d !== day) { day = d; html += `<div class="day"><span>${esc(d)}</span></div>`; }
     const isNew = (m.received_at || 0) > ackedRecv;
+    const c = fmtContent(m);
     html += `<div class="msg${isNew ? ' new' : ''}">
       <div class="meta"><span class="sender">${esc(m.sender_name || m.sender_username || m.sender_id || '?')}</span><span class="type">${esc(m.type || 'text')}</span>${deliveryTag(m)}<span>${esc(fmtTime(m.create_time))}</span><span>${esc(m.user_name || m.user || '')}</span></div>
-      <div class="content">${esc(m.content || '')}</div>
+      <div class="content"${c.title ? ` title="${esc(c.title)}"` : ''}>${c.html}</div>
     </div>`;
   }
   html += `<div class="loadmore"><button onclick="loadOlder()">加载更早</button></div>`;
