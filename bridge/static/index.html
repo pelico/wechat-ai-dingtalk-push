@@ -45,6 +45,7 @@
   .empty { text-align: center; color: #86909c; padding: 80px 20px; font-size: 14px; line-height: 2; }
   .empty code { background: #fff; border: 1px solid #e4e6eb; padding: 2px 6px; border-radius: 4px; font-size: 12px; }
   .loadmore { text-align: center; margin: 6px 0; }
+  .loadmore.hint-end { color: #86909c; font-size: 12px; }
   .msg .dtag { font-size: 11px; border-radius: 4px; padding: 1px 7px; }
   .dtag.ok { background: #e8f7ec; color: #0a7d38; }
   .dtag.pending { background: #e8f3ff; color: #1559b3; }
@@ -174,13 +175,17 @@
 <script>
 'use strict';
 // ---------- 状态 ----------
-const POLL_MS = 5000, PAGE = 500;
+const POLL_MS = 5000, PAGE = 500, MAX_PAGE = 2000;   // MAX_PAGE 与服务端 limit 上限一致
 let token = localStorage.getItem('bridge_token') || '';
 let chat = '';            // 精确 username（'' = 全部）
 let q = '', qTimer = null;
 let type = '';
-let offset = 0;
-let msgs = [];            // 当前过滤窗口（升序）
+// 「加载更早」用「把窗口变大」实现，不用 offset 往后翻：
+// offset 是「从最新往前数第 N 条」，小数据量下点一次就直接翻过队尾，
+// 服务端回空列表，整个面板变成「暂无消息」（这正是它以前的表现）。
+let pageSize = PAGE;
+let lastTotal = 0;        // 当前筛选条件下的总条数（服务端返回）
+let msgs = [];            // 当前过滤窗口（新→旧）
 let chatsData = [];       // 全量会话列表（服务端 /api/chats，不随消息筛选变化）
 let typeCounts = {};
 let maxRecv = 0;          // 见过的最大 received_at（增量判定）
@@ -215,7 +220,7 @@ function askToken() {
 async function load() {
   try {
     const [d, s, ch] = await Promise.all([
-      api(`/api/messages?limit=${PAGE}&offset=${offset}` +
+      api(`/api/messages?limit=${pageSize}&offset=0` +
           `&chat=${encodeURIComponent(chat)}&type=${encodeURIComponent(type)}` +
           (q ? `&q=${encodeURIComponent(q)}` : '')),
       api('/api/stats'),
@@ -224,6 +229,7 @@ async function load() {
     chatsData = ch.chats || [];
     const prevMax = maxRecv;
     msgs = d.messages || [];
+    lastTotal = d.total || 0;
     maxRecv = msgs.reduce((a, m) => Math.max(a, m.received_at || 0), prevMax);
     // 首屏（prevMax 为 0）：把已读位置直接推到最新，历史消息不标"新"不闪框
     if (!prevMax && maxRecv) ackedRecv = maxRecv;
@@ -306,7 +312,7 @@ function renderChips() {
     const el = document.createElement('span');
     el.className = 'chip' + (t === type ? ' active' : '');
     el.textContent = t === '' ? '全部' : `${t}`;
-    el.onclick = () => { type = t; offset = 0; box.dataset.sig = ''; load(); };
+    el.onclick = () => { type = t; pageSize = PAGE; box.dataset.sig = ''; load(); };
     box.appendChild(el);
   }
 }
@@ -338,7 +344,7 @@ function renderHb() {
 
 function renderStats(s, windowTotal) {
   $('stat').textContent = `消息 ${s.total} · 会话 ${s.chats} · 保留上限 ${s.max_messages}`;
-  $('filterInfo').textContent = `当前窗口 ${windowTotal} 条${offset ? `（往前翻 ${offset} 条）` : ''}`;
+  $('filterInfo').textContent = `当前窗口 ${windowTotal} 条${windowTotal < lastTotal ? `（共 ${lastTotal} 条）` : ''}`;
   // 用服务端时间校准本地时钟，避免浏览器/主机时差把倒计时算歪
   hbSkew = (s.server_now || 0) - Date.now() / 1000;
   hbPoll = s.poll_interval || 30;
@@ -445,7 +451,10 @@ function render() {
   const feed = $('feed');
   if (!msgs.length) {
     lastFeedHtml = '';
-    feed.innerHTML = `<div class="empty">暂无消息<br>等待宿主机采集器推送，或运行 <code>python host_collector.py --once</code><br>也可调整搜索 / 类型 / 会话筛选条件</div>`;
+    // 有筛选条件时说「没有符合条件」，别让人误以为采集器挂了
+    feed.innerHTML = (chat || q || type)
+      ? `<div class="empty">没有符合条件的消息<br>试试清空搜索 / 类型 / 会话筛选</div>`
+      : `<div class="empty">暂无消息<br>等待宿主机采集器推送，或运行 <code>python host_collector.py --once</code><br>也可调整搜索 / 类型 / 会话筛选条件</div>`;
     return;
   }
   // API 返回新→旧：新的最前，旧的在后；「加载更早」按钮在底部
@@ -462,7 +471,12 @@ function render() {
       <div class="content"${c.title ? ` title="${esc(c.title)}"` : ''}>${c.html}</div>
     </div>`;
   }
-  html += `<div class="loadmore"><button onclick="loadOlder()">加载更早</button></div>`;
+  // 没更多可翻时明确收口，不再给一个点下去会变空白的按钮
+  if (msgs.length < lastTotal && pageSize < MAX_PAGE) {
+    html += `<div class="loadmore"><button onclick="loadOlder()">加载更早（还有 ${lastTotal - msgs.length} 条）</button></div>`;
+  } else {
+    html += `<div class="loadmore hint-end">已到最早${msgs.length < lastTotal ? '（窗口已达上限 2000 条）' : ''}</div>`;
+  }
   // 内容无变化不重绘：避免每 5 秒自动刷新重建 DOM，导致"新消息"动画反复重放
   if (html === lastFeedHtml) return;
   lastFeedHtml = html;
@@ -471,12 +485,18 @@ function render() {
   if (newCount > 0 && wasTop) feed.scrollTop = 0;
   else feed.scrollTop = Math.min(feed.scrollTop, Math.max(0, feed.scrollHeight - feed.clientHeight));
 }
-function setChat(u) { chat = u; offset = 0; ackNew(); load(); }
+function setChat(u) { chat = u; pageSize = PAGE; ackNew(); load(); }
 function onSearch() {
   clearTimeout(qTimer);
-  qTimer = setTimeout(() => { q = $('q').value.trim(); offset = 0; load(); }, 300);
+  qTimer = setTimeout(() => { q = $('q').value.trim(); pageSize = PAGE; load(); }, 300);
 }
-async function loadOlder() { offset += PAGE; await load(); }
+// 「加载更早」= 把窗口从 500 扩到 1000/1500/2000 再取一次首屏，
+// 这样新消息轮询（同样 offset=0）不会把已经翻出来的旧消息顶掉。
+async function loadOlder() {
+  if (pageSize >= MAX_PAGE || msgs.length >= lastTotal) return;
+  pageSize = Math.min(MAX_PAGE, pageSize + PAGE);
+  await load();
+}
 function ackNew() {
   ackedRecv = maxRecv;
   newCount = 0;
@@ -500,7 +520,7 @@ function beep() {
 async function clearAll() {
   if (!confirm('确定清空所有消息？（不影响微信本地数据，仅清空桥的展示缓存）')) return;
   await api('/api/messages', { method: 'DELETE' });
-  maxRecv = 0; ackedRecv = 0; newCount = 0; offset = 0;
+  maxRecv = 0; ackedRecv = 0; newCount = 0; pageSize = PAGE;
   load();
 }
 async function exportData(fmt) {
