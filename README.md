@@ -79,6 +79,6 @@ BRIDGE_TOKEN=$(python -c "import secrets;print(secrets.token_urlsafe(32))") dock
 
 ## 已知现象
 
-- **WAL 警告**：微信在线时 WAL 活跃写入，无法取一致快照，退回主库——最近几秒消息可能延迟到下次 checkpoint，无写操作。
+- **WAL 警告（已修复，2026-12-13）**：微信在线时 WAL 活跃写入，库里 `_merge_wal` 会改写 page 1 页数字段，导致 `quick_check` 失败并退回仅主库快照，表现为「几轮没有、之后一起出现」。`collector/wal_snapshot_fix.py` 已覆盖修正（只去掉页数改写，仍过 `quick_check`，不通过照旧退回主库），`WAL_MERGE_FIX=0` 可回退。详见 `docs/阶段总结-2026-12-13.md`。
 - **实测记录**（2026-12-09，账号已脱敏）：`--once` 拉取 4 条真实消息推送桥，前端正确显示昵称与时间。
 - **明文落盘知情项**：`data/messages.json` 与水位文件均为明文含聊天内容，仅建议个人设备自用。
