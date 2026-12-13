@@ -152,6 +152,17 @@ rem 一键停止：按端口找属主，结束整棵进程树（无窗运行没有黑窗可关）
     echo "..\python\pythonw.exe" -X utf8 stop_bridge.py %%*
 ) > "%DIST%\stop.bat"
 
+rem 版本戳：产物拷到别的机器后，能一眼看出它是从哪个提交构建的
+set GITREV=unknown
+set GITDIRTY=
+for /f "delims=" %%i in ('git rev-parse --short HEAD 2^>nul') do set GITREV=%%i
+for /f "delims=" %%i in ('git status --porcelain 2^>nul') do set GITDIRTY=+dirty
+(
+    echo build_time=%DATE% %TIME%
+    echo git_commit=%GITREV%%GITDIRTY%
+    echo python=embeddable 3.11.9 amd64
+) > "%DIST%\BUILD.txt"
+
 rem 清理临时文件
 del /q "%TEMP%\%PY_ZIP%" 2>nul
 del /q "%TEMP%\get-pip.py" 2>nul
@@ -171,6 +182,7 @@ echo.
 echo  依赖缓存: %PYENV%
 echo    已存在则跳过联网（本次若为下载安装，已自动回写）
 echo    想强制重装依赖: 删掉该目录后重跑本脚本
+echo  构建来源: %GITREV%%GITDIRTY%   (版本戳见 %DIST%\BUILD.txt)
 echo  自检: python 内已装 wechatauto-replica==1.3.0.3 --no-deps
 echo  更新: 微信升级后重跑本脚本即可重建
 echo ============================================================
