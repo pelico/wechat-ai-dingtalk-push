@@ -295,6 +295,34 @@ def load_config(data_dir: str | Path) -> dict[str, Any]:
     return cfg
 
 
+# 面板每 5 秒轮询 /api/stats 与 /api/config，二者都会走 load_config 读盘。
+# 配置不常变，这里给「读」加一层 (mtime_ns, size) → 结果 的模块级缓存；
+# 写（save_config 用 os.replace）会改变 mtime，下次读取自动失效。返回的是
+# 一份拷贝，调用方改动不影响缓存；代价是每次多一次浅拷贝（配置很小）。
+_cfg_read_cache: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
+
+
+def load_config_cached(data_dir: str | Path) -> dict[str, Any]:
+    """带文件 mtime 缓存的 load_config：读侧高频调用（面板轮询）免去每 5 秒读盘。"""
+    p = config_path(data_dir)
+    key = str(Path(data_dir))
+    try:
+        sig = (p.stat().st_mtime_ns, p.stat().st_size)
+    except OSError:
+        sig = (0, 0)
+    cached = _cfg_read_cache.get(key)
+    if cached is not None and cached[0] == sig:
+        return dict(cached[1])
+    cfg = load_config(data_dir)
+    _cfg_read_cache[key] = (sig, cfg)
+    return dict(cfg)
+
+
+def invalidate_config_cache(data_dir: str | Path) -> None:
+    """配置保存后失效读缓存（os.replace 已改 mtime，本函数是双保险，防同 ns 写入）。"""
+    _cfg_read_cache.pop(str(Path(data_dir)), None)
+
+
 def save_config(data_dir: str | Path, cfg: dict[str, Any]) -> dict[str, Any]:
     """校验 + 原子写回（tmp + os.replace）。返回规整后的配置。"""
     merged = {**DEFAULTS, **{k: cfg.get(k, DEFAULTS[k]) for k in DEFAULTS}}

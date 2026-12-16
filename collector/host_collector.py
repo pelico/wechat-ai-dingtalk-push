@@ -44,7 +44,6 @@ SQLite 全库校验失败 → 被判定「WAL 合并失败」→ 退回仅主库
 from __future__ import annotations
 
 import argparse
-import copy
 import json
 import os
 import re
@@ -450,6 +449,36 @@ def push(messages: list[dict[str, Any]]) -> bool:
         return False
 
 
+def _snapshot_state(state: dict[str, Any]) -> dict[str, Any]:
+    """水位浅快照：等价于 copy.deepcopy(state) 但省去递归。
+
+    state 结构固定为两层扁平：顶层只有 `seq` / `session_last_time` 两个
+    dict（value 均为标量 int/str）与 `_account` 标量。collect_once 只就地改
+    这两个子 dict 的顶层 value、不动更深层（没有更深层），所以浅拷贝这两个
+    子 dict 即能完整还原；顶层键集合单独记录，以还原首次 setdefault 新增的键。
+    """
+    return {
+        "seq": dict(state.get("seq") or {}),
+        "session_last_time": dict(state.get("session_last_time") or {}),
+        "keys": set(state.keys()),
+        "account": state.get("_account"),
+    }
+
+
+def _restore_state(state: dict[str, Any], snap: dict[str, Any]) -> None:
+    """用 _snapshot_state 的快照精确还原 state（回滚）。"""
+    state.clear()
+    # seq 原来就存在才还原（空 state 回滚后不应残留空 seq）
+    if "seq" in snap["keys"] or snap["seq"]:
+        state["seq"] = snap["seq"]
+    # session_last_time 若原来不存在，回滚时也不该留一个空 dict（保持「严格还原」）
+    if "session_last_time" in snap["keys"] or snap["session_last_time"]:
+        state["session_last_time"] = snap["session_last_time"]
+    # _account 若原来不存在，回滚时也不该残留
+    if "_account" in snap["keys"] and snap["account"] is not None:
+        state["_account"] = snap["account"]
+
+
 def run_loop(db, state: dict[str, Any], deliver, *,
              dry_run: bool = False, once: bool = False,
              force_full: bool = False, config_fn=None,
@@ -554,8 +583,9 @@ def run_loop(db, state: dict[str, Any], deliver, *,
                         time.sleep(delay)
                         continue
             # 快照：collect_once 会就地推进水位，推送失败 / dry-run 时整体回滚，
-            # 保证「不丢消息」语义——成功才提交，失败下轮重推
-            before = copy.deepcopy(state)
+            # 保证「不丢消息」语义——成功才提交，失败下轮重推。
+            # 用浅快照替代 deepcopy：state 是两层扁平结构，浅拷贝两个子 dict 即等价。
+            before = _snapshot_state(state)
             # 上次若有快照「WAL 合并失败」，清掉其 WAL 签名让本轮重试合并。
             # 不清的话库会认为 WAL 没变、一直复用缺最新消息的旧快照（本次实测的
             # 「微信在后台时几轮收不到」就是这个）；每 3 轮重试一次，避免持续失败时空转。
@@ -589,8 +619,7 @@ def run_loop(db, state: dict[str, Any], deliver, *,
                 if dry_run:
                     for m in msgs[-5:]:
                         print(json.dumps(m, ensure_ascii=False))
-                    state.clear()
-                    state.update(before)  # dry-run 不落盘：磁盘水位不变，--once 可重推同一批
+                    _restore_state(state, before)  # dry-run 不落盘：磁盘水位不变，--once 可重推同一批
                 else:
                     # 交付可能「返回 False」也可能「抛异常」（磁盘满、写库失败、连接中断）。
                     # 两种都必须回滚水位——否则 seq 已推进、消息永久补不回来。
@@ -603,8 +632,7 @@ def run_loop(db, state: dict[str, Any], deliver, *,
                         save_state(state)     # 只有交付成功才提交水位
                         _SEEDED.clear()
                     else:
-                        state.clear()
-                        state.update(before)
+                        _restore_state(state, before)
                         print("[warn] 推送失败，水位已回滚，下轮重推", file=sys.stderr)
             elif _SEEDED and not dry_run:
                 # 本轮只种了水位、没有新消息：种子本身也要落盘。
@@ -622,8 +650,7 @@ def run_loop(db, state: dict[str, Any], deliver, *,
             # 本轮无论在哪一步炸掉，内存里的水位都可能已被就地推进（collect_once
             # 边读边推进）；未提交就回滚，否则这些消息下轮会被水位跳过、永远补不回。
             if before is not None:
-                state.clear()
-                state.update(before)
+                _restore_state(state, before)
             msg = str(e)
             key_missing = ("无可用密钥" in msg) or ("未检测到 Weixin.exe" in msg)
             if key_missing:

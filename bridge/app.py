@@ -70,6 +70,7 @@ if not TOKEN:
 _lock = threading.Lock()
 _messages: deque[dict[str, Any]] = deque(maxlen=MAX_MESSAGES)
 _seen: set[str] = set()
+_by_key: dict[str, dict[str, Any]] = {}  # 去重键 → 消息 dict（与 _messages 同步增删）
 _last_ingest_at: int = 0  # 采集器最近一次成功推送的时间（心跳）
 
 
@@ -89,7 +90,7 @@ def _key(m: dict[str, Any]) -> str:
 
 
 def _load() -> None:
-    global _messages, _seen, _last_ingest_at
+    global _messages, _seen, _by_key, _last_ingest_at
     if not PERSIST:
         return
     if STORE_PATH.exists():
@@ -108,18 +109,22 @@ def _load() -> None:
             pass
     # _seen 必须与窗口内容严格一致：deque 满了会丢弃最旧的，对应 key 也要淘汰，
     # 否则常驻进程的 _seen 只增不减（每天约 +5000 个 key，一年上百 MB）。
+    # _by_key 与 _seen 同样重建，保证「key → 消息」映射与窗口一致。
     _seen = {_key(m) for m in _messages}
+    _by_key = {_key(m): m for m in _messages}
 
 
-_persist_dirty = False
+_persist_dirty = False           # 消息内容变化（入库/清空）→ 需及时落盘
+_delivery_dirty = False          # 仅投递状态变化 → 可低频合并落盘
+_delivery_since = 0.0            # 投递状态最近一次落盘时间
 
 
 def _persist() -> None:
     # 原子写：先写临时文件再替换，避免进程中断留下半截 JSON（_load 会静默丢弃损坏文件）
     # 紧凑序列化：indent=2 会让文件大 ~23%，且解析更慢（这份文件是缓存，不需要人读）
-    global _persist_dirty
+    global _persist_dirty, _delivery_dirty, _delivery_since
     if not PERSIST:
-        _persist_dirty = False
+        _persist_dirty = _delivery_dirty = False
         return
     tmp = STORE_PATH.with_suffix(".json.tmp")
     tmp.write_text(
@@ -128,25 +133,34 @@ def _persist() -> None:
     )
     os.replace(tmp, STORE_PATH)
     _persist_dirty = False
+    _delivery_dirty = False
+    _delivery_since = time.time()
 
 
 def _mark_dirty() -> None:
-    """入库/状态变化只置脏，由后台线程合并落盘（原来每批都全量重写 1MB 文件）。"""
+    """消息内容变化（入库/清空）只置脏，由后台线程合并落盘（原来每批都全量重写 1MB 文件）。"""
     global _persist_dirty
     _persist_dirty = True
 
 
+def _mark_delivery_dirty() -> None:
+    """仅投递状态变化（pending→ok/queued/failed）：高频且重启后可重投自愈，
+    单独标记、由后台线程按更长的间隔合并落盘，避免每条消息的状态翻转都全量重写 1MB。"""
+    global _delivery_dirty
+    _delivery_dirty = True
+
+
 def _flush_on_exit() -> None:
-    """退出前把未落盘的脏数据写掉（最多丢 1 秒）。
+    """退出前把未落盘的脏数据写掉（最多丢几秒）。
 
     用带超时的抢锁：退出时后台线程可能正卡在写文件上，不能无限等（否则进程挂死）。
     """
-    if not _persist_dirty:
+    if not _persist_dirty and not _delivery_dirty:
         return
     if not _lock.acquire(timeout=2):
         return
     try:
-        if _persist_dirty:
+        if _persist_dirty or _delivery_dirty:
             _persist()
     except Exception:
         pass
@@ -246,36 +260,42 @@ def _summarize_delivery(targets: dict[str, str]) -> str:
 
 
 def _on_delivery_status(key: str, target: str, status: str, detail: str) -> None:
-    """pusher 线程回调：按 key + 端更新投递状态（内存即时生效，落盘由节流线程负责）。"""
+    """pusher 线程回调：按 key + 端更新投递状态（内存即时生效，落盘由节流线程负责）。
+
+    用 _by_key 映射 O(1) 定位消息，不再倒序线性扫描整个窗口。
+    """
     label = target or "默认"
     with _lock:
-        for m in reversed(_messages):
-            if _key(m) == key:
-                d = m.get("delivery") or {}
-                tmap = dict(d.get("targets") or {})
-                tmap[label] = status
-                if status == "ok":
-                    done = [k for k, v in tmap.items() if v == "ok"]
-                    text = "已投递 " + "、".join(done)
-                else:
-                    text = detail
-                m["delivery"] = {"familysql": _summarize_delivery(tmap),
-                                 "detail": text[:200], "targets": tmap}
-                break
-    _mark_dirty()
+        m = _by_key.get(key)
+        if m is not None:
+            d = m.get("delivery") or {}
+            tmap = dict(d.get("targets") or {})
+            tmap[label] = status
+            if status == "ok":
+                done = [k for k, v in tmap.items() if v == "ok"]
+                text = "已投递 " + "、".join(done)
+            else:
+                text = detail
+            m["delivery"] = {"familysql": _summarize_delivery(tmap),
+                             "detail": text[:200], "targets": tmap}
+    _mark_delivery_dirty()
 
 
 def _persist_loop() -> None:
-    """统一落盘线程：入库与投递状态都只置脏，这里每 1 秒合并写一次。
+    """统一落盘线程：入库与投递状态都只置脏，这里合并写。
 
-    原来每批入库都全量重写 messages.json（2000 条 ≈ 109 万字节 / 19ms），
-    两条写路径还会互相覆盖。现在最多 1 秒合并一次，崩溃窗口 ≤1 秒。
+    消息内容变化（_persist_dirty）每 1 秒内落盘；仅投递状态变化
+    （_delivery_dirty）按 5 秒间隔合并落盘——投递状态翻转频繁（每条消息
+    pending→ok 至少一次），且重启后可通过重投自愈，不必每次都全量重写 1MB。
     """
     while True:
-        if _persist_dirty:
+        now = time.time()
+        # 投递状态：距上次落盘 ≥5 秒才写（或内容也脏了，则一并写掉）
+        do_write = _persist_dirty or (_delivery_dirty and now - _delivery_since >= 5.0)
+        if do_write:
             try:
                 with _lock:
-                    if _persist_dirty:
+                    if _persist_dirty or (_delivery_dirty and time.time() - _delivery_since >= 5.0):
                         _persist()
             except Exception:
                 _mark_dirty()   # 写失败保留脏标记，下一轮重试
@@ -292,7 +312,7 @@ def config_public() -> dict[str, Any]:
     分流里每个端各有一份 token，一并打码并附 `token_set`——
     前端原样回传空串表示「不修改」，传一个空格表示「清除」。
     """
-    cfg = fs.load_config(DATA_DIR)
+    cfg = fs.load_config_cached(DATA_DIR)
     out = dict(cfg)
     out["familysql_token"] = ""
     out["token_set"] = bool(cfg["familysql_token"])
@@ -381,9 +401,12 @@ def ingest_messages(messages: list[dict[str, Any]], source: str = "") -> dict[st
             if k in _seen:
                 continue
             if len(_messages) >= MAX_MESSAGES:
-                # deque 会自动丢弃最左（最旧）一条，对应的去重键必须一起淘汰
-                _seen.discard(_key(_messages[0]))
+                # deque 会自动丢弃最左（最旧）一条，对应的去重键与映射必须一起淘汰
+                _evict_key = _key(_messages[0])
+                _seen.discard(_evict_key)
+                _by_key.pop(_evict_key, None)
             _seen.add(k)
+            _by_key[k] = m
             m.setdefault("received_at", int(time.time()))
             _messages.append(m)
             _init_delivery(m, k)
@@ -454,7 +477,7 @@ def stats(authorization: str | None = Header(default=None)) -> dict[str, Any]:
         _ds = [(m.get("delivery") or {}).get("familysql") for m in items]
         fs_queued_msgs = sum(1 for d in _ds if d == "queued")
         fs_failed_msgs = sum(1 for d in _ds if d == "failed")
-    cfg = fs.load_config(DATA_DIR)   # 面板倒计时需要知道当前轮询间隔
+    cfg = fs.load_config_cached(DATA_DIR)   # 面板倒计时需要知道当前轮询间隔
     return {
         "total": len(items),
         "chats": len(chat_counter),
@@ -508,7 +531,7 @@ def chats(authorization: str | None = Header(default=None)) -> dict[str, Any]:
     """会话列表（面板白名单编辑用）：已采集会话 + 会话发现到的未采集会话，
     按最近活跃倒序，附白名单状态与采集标记。"""
     _check_auth(authorization)
-    cfg = fs.load_config(DATA_DIR)
+    cfg = fs.load_config_cached(DATA_DIR)
     wl = set(cfg["whitelist"])
     with _lock:
         agg: dict[str, dict[str, Any]] = {}
@@ -579,6 +602,7 @@ def set_config(body: ConfigBody, authorization: str | None = Header(default=None
         fs.save_config(DATA_DIR, {**current, **patch})
     except fs.ConfigError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    fs.invalidate_config_cache(DATA_DIR)   # 读缓存显式失效（save_config 的 os.replace 已改 mtime，双保险）
     fs_pusher.invalidate_cfg()   # 保存即生效，不等 1s 缓存过期
     return {"ok": True, "config": config_public()}
 
@@ -601,11 +625,12 @@ def flush_now(authorization: str | None = Header(default=None)) -> dict[str, Any
 
 @app.delete("/api/messages")
 def clear(authorization: str | None = Header(default=None)) -> dict[str, Any]:
-    global _messages, _seen, _last_ingest_at
+    global _messages, _seen, _by_key, _last_ingest_at
     _check_auth(authorization)
     with _lock:
         _messages = deque(maxlen=MAX_MESSAGES)
         _seen = set()
+        _by_key = {}
         _last_ingest_at = 0
         _persist()
     return {"ok": True}
