@@ -601,13 +601,28 @@ def run_loop(db, state: dict[str, Any], deliver, *,
                     "last_key_read_at": _KEY_LAST_AT,
                     "round": poll,
                 }
-                # 密钥缓存快照：有效密钥数/总库数 + 缓存文件修改时间。
-                # 缓存时间 = 最近一次密钥被（重）写入的时刻——比「加载次数」
-                # 更直观：微信重登产生新密钥后这里会变新，否则保持旧值。
+                # 密钥缓存「存活」时间：按缓存**载荷**（解密后的密钥内容）哈希判断，
+                # 而不是文件 mtime 或原始文件字节——启动时的校验流程会原样重写
+                # 缓存（内容不变），且 DPAPI 加密每次写都带随机熵，两者都恒变。
+                # 载荷哈希变了 = 密钥真的换了（微信重登后重新提取），此时才刷新
+                # 记录时间并落盘 state。
                 try:
+                    import hashlib
                     kf = getattr(db, "keys_file", "")
-                    if kf and os.path.exists(kf):
-                        status["key_cache_at"] = int(os.path.getmtime(kf))
+                    dbm = sys.modules.get("wechatauto.db")
+                    if kf and os.path.exists(kf) and dbm is not None:
+                        payload = dbm._unprotect_key_cache(open(kf, "rb").read())
+                        if payload:
+                            h = hashlib.sha256(payload).hexdigest()
+                            prev = state.get("key_cache") or {}
+                            if prev.get("hash") != h:
+                                state["key_cache"] = {"hash": h,
+                                                      "at": int(os.path.getmtime(kf))}
+                                try:
+                                    save_state(state)
+                                except Exception:
+                                    pass
+                            status["key_cache_at"] = (state.get("key_cache") or {}).get("at")
                     status["key_ok"] = len(getattr(db, "_keys", {}) or {})
                     status["key_total"] = len(getattr(db, "_db_files", []) or [])
                 except Exception:
