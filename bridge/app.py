@@ -427,9 +427,10 @@ def config_public() -> dict[str, Any]:
 def _init_delivery(m: dict[str, Any], key: str) -> None:
     """入库即决定投递路径：已配置 → 按会话分流入缓冲（pending）；否则仅记录（off）。
 
-    白名单语义 v2（推送开关）：名单非空时只有勾选的会话推送 familysql，
-    未勾选的照常进面板、标记 skipped（与采集解耦——采集器不再按白名单过滤）；
-    空名单 = 全部推送。勾选/取消对下一条入库消息生效，已入库消息不变。
+    白名单语义 v2（推送开关）：白名单是**显式推送清单**——只有勾选的会话
+    推送 familysql，不勾或名单为空 = 只进面板不推送（宁可不推，不可误推）。
+    与采集解耦：采集器不再按白名单过滤，所有会话照常采集进面板。
+    勾选/取消对下一条入库消息生效，已入库消息不变。
     """
     if not fs_pusher.configured():
         m["delivery"] = {"familysql": "off", "detail": "familysql 未配置或未启用"}
@@ -437,8 +438,9 @@ def _init_delivery(m: dict[str, Any], key: str) -> None:
     wl = {str(x).strip()
           for x in (fs.load_config_cached(DATA_DIR).get("whitelist") or [])
           if str(x).strip()}
-    if wl and m.get("user") not in wl and m.get("user_name") not in wl:
-        # 推送白名单未勾选：消息只进面板，不推送（username 或显示名命中都算）
+    if not wl or (m.get("user") not in wl and m.get("user_name") not in wl):
+        # 未勾选（含名单为空）：消息只进面板，不推送。空名单=零推送是刻意的
+        # 安全默认——配好 familysql 但忘勾名单时，不会把全部私聊推出去。
         m["delivery"] = {"familysql": "skipped", "detail": "未勾选推送（仅面板）"}
         return
     item = fs.build_inbox_item(m)
@@ -700,13 +702,15 @@ def chats(response: Response, authorization: str | None = Header(default=None),
             agg[u] = {"chat_id": u, "name": u, "count": 0, "last_time": 0}
     items = sorted(agg.values(), key=lambda x: x["last_time"], reverse=True)
     for c in items:
-        c["whitelisted"] = (not wl) or (c["chat_id"] in wl)
+        # 推送白名单是显式清单：只有勾选的会话算「推送中」（空名单 = 零推送）
+        c["whitelisted"] = c["chat_id"] in wl
         c["collected"] = c["count"] > 0
         # 该会话当前会投往哪些端（面板直接显示「→ 家庭、工作」，不用再算一遍）
         c["route"] = [fs.target_label(t) for t in fs.route_targets(
             cfg, {"chat_key": c["chat_id"],
                   "chat_name": "" if c["name"] == c["chat_id"] else c["name"]})]
-    return {"chats": items, "whitelist": cfg["whitelist"], "filter_all": not wl,
+    # filter_all 已废弃（旧「空名单=收全部」语义的兼容字段），恒为 False
+    return {"chats": items, "whitelist": cfg["whitelist"], "filter_all": False,
             "route_default": cfg.get("route_default") or "default"}
 
 

@@ -113,7 +113,7 @@ BRIDGE_TOKEN=$(python -c "import secrets;print(secrets.token_urlsafe(32))") dock
 
 ## familysql 投递（可选）
 
-面板 **⚙ 设置** 配置：推送白名单勾选 + familysql 地址/Token/批量参数。**推送白名单是推送开关**：所有会话照常采集并显示在面板，勾选的会话才推送 familysql，不勾 = 只进面板不推送，空名单 = 全部推送；对下一条入库消息生效（已入库消息不变）。另有 `COLLECT_CHATS` 环境变量做部署级采集门控（默认不设 = 采集全部）。未配置 familysql 时消息仅入面板缓存。链路：入库 → 投递 → `POST {url}/api/inbox`（Bearer，按 `source_id` 幂等去重）→ 失败落盘 `familysql_queue.jsonl`，每 20 秒自动重投（**不等下一条新消息**）。语音/图片/视频只投占位，不投二进制。
+面板 **⚙ 设置** 配置：推送白名单勾选 + familysql 地址/Token/批量参数。**推送白名单是显式推送清单**：所有会话照常采集并显示在面板，只有勾选的会话才推送 familysql；不勾或名单为空 = 只进面板、一个都不推（宁可不推，不误推）。对下一条入库消息生效（已入库消息不变）。另有 `COLLECT_CHATS` 环境变量做部署级采集门控（默认不设 = 采集全部）。未配置 familysql 时消息仅入面板缓存。链路：入库 → 投递 → `POST {url}/api/inbox`（Bearer，按 `source_id` 幂等去重）→ 失败落盘 `familysql_queue.jsonl`，每 20 秒自动重投（**不等下一条新消息**）。语音/图片/视频只投占位，不投二进制。
 
 面板内部去重按 `server_id` 优先、`local_id` 次之：`sort_seq` 是毫秒时间戳，同一会话同毫秒多条会算出相同的键，会造成「明明收到了、面板少一条」。
 

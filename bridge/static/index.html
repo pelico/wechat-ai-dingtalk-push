@@ -121,7 +121,7 @@
     <div class="hint">保存即生效：推送白名单对下一条入库消息生效（已入库消息不变）；familysql 参数立即生效（与 master 管理台同构）。</div>
     <fieldset>
       <legend>推送白名单（勾选 = 推送 familysql）</legend>
-      <div class="hint">所有会话照常采集并显示在面板；勾选的会话才推送 familysql，不勾 = 只进面板不推送。空名单 = 全部推送。</div>
+      <div class="hint">所有会话照常采集并显示在面板；只有勾选的会话才推送 familysql。不勾或名单为空 = 只进面板、一个都不推（宁可不推，不误推）。</div>
       <input type="text" id="wlSearch" placeholder="搜索会话名 / wxid…" oninput="wlFilter()">
       <div style="display:flex;gap:6px;align-items:center;margin:6px 0;flex-wrap:wrap">
         <span class="chip wl-m active" data-m="" onclick="setWlMode(this)">全部</span>
