@@ -265,7 +265,7 @@ function askToken() {
 let loadSeq = 0, loading = false;   // 防重入：慢请求超过轮询间隔时不叠加，旧响应不覆盖新响应
 async function load() {
   const my = ++loadSeq;
-  if (loading) return;   // 已有在途请求：本次轮询直接跳过，等它返回
+  if (loading) return;   // 已有在途请求：本次调用只登记序号，等在途请求返回后由它补拉一轮
   loading = true;
   try {
     // 条件请求：messages/chats 未变化时服务端回 304，省掉序列化/解析与 DOM 重建；
@@ -312,7 +312,11 @@ async function load() {
       $('status').className = 'badge off';
     }
   } finally {
-    if (my === loadSeq) loading = false;
+    loading = false;
+    // 在途期间有新请求被跳过（如切会话/改搜索）：立即补拉一轮。
+    // 之前这里只在 my === loadSeq 时复位 loading，一旦有请求被跳过，
+    // loading 会永远卡在 true，面板从此不再刷新（切换会话看起来"加载很慢"）。
+    if (my !== loadSeq) load();
   }
 }
 function esc(s) { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }

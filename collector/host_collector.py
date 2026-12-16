@@ -546,10 +546,12 @@ def run_loop(db, state: dict[str, Any], deliver, *,
                 raise SystemExit(
                     "[error] 账号持续被切换，已停止采集。"
                     "请设置 WECHAT_ACCOUNT=<账号目录名> 固定账号后重启。")
-            if stop_event is not None and stop_event.wait(delay):
-                print("[info] 收到停止信号，采集循环退出", flush=True)
-                break
-            time.sleep(delay)
+            if stop_event is not None:
+                if stop_event.wait(delay):
+                    print("[info] 收到停止信号，采集循环退出", flush=True)
+                    break
+            else:
+                time.sleep(delay)
             continue
         account_mismatch = 0
 
@@ -587,10 +589,12 @@ def run_loop(db, state: dict[str, Any], deliver, *,
                               "（避免退化成采集全部会话）", file=sys.stderr)
                         if once:
                             break
-                        if stop_event is not None and stop_event.wait(delay):
-                            print("[info] 收到停止信号，采集循环退出", flush=True)
-                            break
-                        time.sleep(delay)
+                        if stop_event is not None:
+                            if stop_event.wait(delay):
+                                print("[info] 收到停止信号，采集循环退出", flush=True)
+                                break
+                        else:
+                            time.sleep(delay)
                         continue
             # 快照：collect_once 会就地推进水位，推送失败 / dry-run 时整体回滚，
             # 保证「不丢消息」语义——成功才提交，失败下轮重推。
@@ -681,10 +685,12 @@ def run_loop(db, state: dict[str, Any], deliver, *,
                 print(f"[error] 采集异常: {e}", file=sys.stderr)
         if once:
             break
-        if stop_event is not None and stop_event.wait(delay):
-            print("[info] 收到停止信号，采集循环退出", flush=True)
-            break
-        time.sleep(delay)
+        if stop_event is not None:
+            if stop_event.wait(delay):
+                print("[info] 收到停止信号，采集循环退出", flush=True)
+                break
+        else:
+            time.sleep(delay)
 
 
 def _config_fetcher():
