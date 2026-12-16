@@ -262,11 +262,18 @@ function askToken() {
 }
 
 // ---------- 拉取与渲染 ----------
-let loadSeq = 0, loading = false;   // 防重入：慢请求超过轮询间隔时不叠加，旧响应不覆盖新响应
+// 新请求直接取消在途请求（AbortController）：切会话/搜索立即生效，不再
+// 「撞上 5s 轮询在途就要等它返回」（那就是切会话偶尔卡 1~3 秒的原因）。
+// 旧方案是跳过+补拉，安全但慢；被取消的旧响应由序号检查丢弃，不会串数据。
+let loadSeq = 0, inFlightAbort = null;
 async function load() {
   const my = ++loadSeq;
-  if (loading) return;   // 已有在途请求：本次调用只登记序号，等在途请求返回后由它补拉一轮
-  loading = true;
+  if (inFlightAbort) { try { inFlightAbort.abort(); } catch (e) {} }
+  // AbortController 兼容兜底：旧浏览器没有 signal 就走原 fetch，
+  // 过期响应同样被下面的序号检查丢弃，只是多耗一次请求。
+  const ac = (typeof AbortController === 'function') ? new AbortController() : null;
+  inFlightAbort = ac;
+  const signal = ac ? { signal: ac.signal } : {};
   try {
     // 条件请求：messages/chats 未变化时服务端回 304，省掉序列化/解析与 DOM 重建；
     // stats 保持普通心跳（它还承载采集器时钟校准，需每轮拿到 server_now）。
@@ -275,9 +282,9 @@ async function load() {
           (q ? `&q=${encodeURIComponent(q)}` : '');
     const cPath = '/api/chats';
     const [mr, s, ch] = await Promise.all([
-      apiCond(mPath), api('/api/stats'), apiCond(cPath),
+      apiCond(mPath, signal), api('/api/stats', signal), apiCond(cPath, signal),
     ]);
-    if (my !== loadSeq) return;   // 期间又发了新请求（如切会话）：丢弃本次过期结果
+    if (my !== loadSeq) return;   // 已被更新的请求取代：丢弃本次过期结果
     if (ch && !ch.unchanged) {
       chatsData = ch.body.chats || [];
     } else if (ch && ch.unchanged) {
@@ -307,16 +314,13 @@ async function load() {
     $('status').textContent = '已连接';
     $('status').className = 'badge';
   } catch (e) {
+    if (my !== loadSeq) return;   // 被新请求取消（AbortError）：静默，不改连接状态
     if (e.message !== 'unauthorized') {
       $('status').textContent = '连接失败';
       $('status').className = 'badge off';
     }
   } finally {
-    loading = false;
-    // 在途期间有新请求被跳过（如切会话/改搜索）：立即补拉一轮。
-    // 之前这里只在 my === loadSeq 时复位 loading，一旦有请求被跳过，
-    // loading 会永远卡在 true，面板从此不再刷新（切换会话看起来"加载很慢"）。
-    if (my !== loadSeq) load();
+    if (inFlightAbort === ac) inFlightAbort = null;
   }
 }
 function esc(s) { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
