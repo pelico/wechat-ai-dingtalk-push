@@ -15,7 +15,9 @@
 2. **运行时拦截**：`sys.addaudithook` 审计钩子，pyautogui/uiautomation/cv2 等 UI 库及 wechatauto 写模块一 import 即抛错（不可移除，改错代码也会 fail-fast）
 3. **启动自检**：建库后断言进程内仅存在 `wechatauto.{,logger,db,param}`，越界立即退出
 
-另：只调用 `get_new_messages` / `get_sessions` / `get_nickname` 等只读方法；端口绑定 `127.0.0.1`；设置 `BRIDGE_TOKEN` 后除 `/api/health` 与静态页外全部接口要求 Bearer Token（消息属隐私，读接口不裸奔）；水位**推送成功才提交**，失败回滚重推，`--dry-run` 不推送、不推进水位。
+另：只调用 `get_new_messages` / `get_sessions` / `get_nickname` 等只读方法；端口绑定 `127.0.0.1`；设置 `BRIDGE_TOKEN` 后除 `/api/health` 与静态页外全部接口要求 Bearer Token（消息属隐私，读接口不裸奔）；水位**成功入桥才提交**，失败回滚重推，`--dry-run` 不入库、不推进水位。
+
+> **投递确认分两段（知悉）**：采集水位在「消息成功进入本机桥」时即提交，**并不等于已最终送达 familysql**。入桥后 familysql 投递若尚未完成就崩溃/关机，重启时桥只恢复窗口内（`MAX_MESSAGES`）仍标记为 `pending` 的消息；已滑出窗口的消息可能无法恢复，而采集水位又已推进，从而无法补采。是否触发取决于窗口大小、投递速度与停机时机。这条链路当前靠「familysql 落盘队列 + 每 20 秒重投」兜底，但跨重启的可靠恢复尚未覆盖「已滑出窗口」的情况，属已知限制。
 
 ## 运行
 
@@ -34,11 +36,13 @@ python -m venv .venv-bridge
 ```bash
 python run_all.py                    # 前台运行，Ctrl+C 停止
 pythonw run_all.py                   # 无窗口后台
-python run_all.py --once --dry-run   # 单次试跑：只打印，不入库、不推进水位
+python run_all.py --once --dry-run   # 单次试跑：只打印，不入库、不推进水位（见下注）
 python run_all.py --web-only --demo  # 无微信环境预览面板（虚构数据）
 ```
 
 单进程 = uvicorn Web（`127.0.0.1:8765`）+ 只读采集循环，消息进程内直存，数据目录 `bridge/data/`。
+
+> **`--dry-run` 并非完全无副作用**：它确实不入库（不 `ingest_messages`）、不推进采集水位（内存回滚、磁盘水位不动），但**仍会照常启动 Web 桥**，并可能写入 `bridge/data/sessions.json`（会话发现元数据）及初始化数据目录/配置。所以它更像「采集后走一遍本地面板链路，但不提交水位」，而非零副作用的纯试跑。
 
 **单实例约束**：同机（同用户）只允许一个实例在跑，靠 `~/.wechat-bridge/bridge.lock` 文件锁实现。
 第二个实例启动时直接退出（退出码 2）并打印占用者 PID / 端口 / 启动时间；进程被杀后锁由操作系统自动释放，**不会留下需要手动清的僵尸锁**。原因很实在：两个实例共用同一份 `state.json`（采集水位）和同一批微信快照，各自推进会互相覆盖，表现为「消息时有时无」并重复投递。演示/排障要并存时加 `--allow-multi`。
@@ -84,7 +88,7 @@ BRIDGE_TOKEN=$(python -c "import secrets;print(secrets.token_urlsafe(32))") dock
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `BRIDGE_TOKEN` | 空 | Bearer Token，**建议必设** |
+| `BRIDGE_TOKEN` | 空 | Bearer Token，**建议必设**。空 = 仅限回环访问时接口不鉴权 |
 | `BRIDGE_HOST` / `BRIDGE_PORT` | `127.0.0.1` / `8765` | 模式 A 监听地址 |
 | `BRIDGE_URL` | `http://127.0.0.1:8765` | 模式 B 采集器推送目标 |
 | `COLLECT_CHATS` | 空（全部会话） | 会话白名单，逗号分隔 wxid/chatroom |
@@ -100,6 +104,12 @@ BRIDGE_TOKEN=$(python -c "import secrets;print(secrets.token_urlsafe(32))") dock
 | `BRIDGE_TOKEN_DISABLE` | 空 | `1` = 关闭「非回环监听时自动生成 token」的保护（知情项） |
 
 增量预筛：`session.db` 的 `last_timestamp` 未变的会话跳过查询，每 `FULL_SWEEP_EVERY` 轮全量兜底一次。
+
+### 安全边界（仅限本机回环）
+
+- **默认部署就是本机回环**（`BRIDGE_HOST=127.0.0.1`）：此时 `BRIDGE_TOKEN` 留空时接口不鉴权，这是刻意为之——本机面板即开即用。
+- **若改成非回环监听**（`BRIDGE_HOST=0.0.0.0` 或局域网 IP）而没设 `BRIDGE_TOKEN`，代码会**自动生成一个 token 并落盘到 `bridge/data/bridge_token.txt`**，面板首次访问需在弹窗填入；也可用 `BRIDGE_TOKEN_DISABLE=1` 关闭此保护（知情项，等于把消息读取对局域网裸奔）。
+- **无论如何，`bridge/data/` 里的 `messages.json`（明文聊天）、`config.json`（familysql Token）、`sessions.json`、`bridge_token.txt` 都是本机明文**。要远程访问面板，务必妥善管理 token，并意识到这些明文文件对任何能登录这台机器的人都可见。仅限个人自用设备，介意明文落盘可设 `BRIDGE_PERSIST=0`。
 
 ## familysql 投递（可选）
 
