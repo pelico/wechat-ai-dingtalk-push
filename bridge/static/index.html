@@ -305,7 +305,11 @@ async function load() {
         if (soundOn) beep();
       }
       document.title = newCount > 0 ? `(${newCount}) 微信只读桥` : '微信只读桥 · 消息面板';
-      render();
+      const sig = msgsSig();
+      if (sig !== lastMsgSig) {   // 签名没变（他聊有新消息）就不重建本会话 DOM
+        lastMsgSig = sig;
+        render();
+      }
     }
     typeCounts = s.type_counts || {};
     renderChats();
@@ -537,6 +541,18 @@ function fmtContent(m) {
     return mk(`[${t || '消息'}]`);
   }
   return { html: esc(raw), title: '' };
+}
+// 消息轻量签名：server_id + 投递状态/详情。消息入库后内容不可变，唯一会变的
+// 显示字段是投递状态——签名没变就跳过 render()，避免「采集进来的是 B 会话的
+// 消息，却把正在看的 A 会话整个 HTML 重新构建一遍」（采集期间的周期性卡顿）。
+let lastMsgSig = '';
+function msgsSig() {
+  let s = msgs.length + '|' + lastTotal + '|';
+  for (const m of msgs) {
+    const d = m.delivery || {};
+    s += m.server_id + ':' + (d.familysql || '') + ':' + (d.detail || '') + ';';
+  }
+  return s;
 }
 function render() {
   const feed = $('feed');

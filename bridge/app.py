@@ -122,22 +122,34 @@ _delivery_dirty = False          # 仅投递状态变化 → 可低频合并落�
 _delivery_since = 0.0            # 投递状态最近一次落盘时间
 
 
-def _persist() -> None:
-    # 原子写：先写临时文件再替换，避免进程中断留下半截 JSON（_load 会静默丢弃损坏文件）
-    # 紧凑序列化：indent=2 会让文件大 ~23%，且解析更慢（这份文件是缓存，不需要人读）
+def _persist_take_locked() -> list[dict[str, Any]] | None:
+    """调用方须持有 _lock：复制消息窗口浅快照并重置脏标记，返回快照。
+
+    浅拷贝就够：投递回调只会「整体替换」消息的 delivery 字典，不会在原地
+    改嵌套结构，快照与活数据互不干扰。真正费时的序列化+写盘放在
+    _persist_write() 锁外做——2000 条整体 dumps 要几十到几百毫秒，拿着
+    _lock 做会把面板所有接口一起堵住（采集期间面板「卡」的主因）。
+    """
     global _persist_dirty, _delivery_dirty, _delivery_since
     if not PERSIST:
         _persist_dirty = _delivery_dirty = False
-        return
-    tmp = STORE_PATH.with_suffix(".json.tmp")
-    tmp.write_text(
-        json.dumps(list(_messages), ensure_ascii=False, separators=(",", ":")),
-        encoding="utf-8",
-    )
-    os.replace(tmp, STORE_PATH)
+        return None
+    snap = [dict(m) for m in _messages]
     _persist_dirty = False
     _delivery_dirty = False
     _delivery_since = time.time()
+    return snap
+
+
+def _persist_write(snapshot: list[dict[str, Any]]) -> None:
+    """锁外原子写：临时名带进程/线程标识（persist 线程与退出补写并发时，
+    固定 .tmp 名会在 Windows 上互撞 WinError 32）。"""
+    tmp = STORE_PATH.with_suffix(f".json.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(
+        json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")),
+        encoding="utf-8",
+    )
+    os.replace(tmp, STORE_PATH)
 
 
 def _mark_dirty() -> None:
@@ -160,15 +172,20 @@ def _flush_on_exit() -> None:
     """
     if not _persist_dirty and not _delivery_dirty:
         return
-    if not _lock.acquire(timeout=2):
-        return
-    try:
-        if _persist_dirty or _delivery_dirty:
-            _persist()
-    except Exception:
-        pass
-    finally:
-        _lock.release()
+    snap = None
+    if _lock.acquire(timeout=2):
+        try:
+            if _persist_dirty or _delivery_dirty:
+                snap = _persist_take_locked()
+        except Exception:
+            snap = None
+        finally:
+            _lock.release()
+    if snap is not None:
+        try:
+            _persist_write(snap)
+        except Exception:
+            pass
 
 
 atexit.register(_flush_on_exit)
@@ -303,12 +320,19 @@ def _persist_loop() -> None:
         # 投递状态：距上次落盘 ≥5 秒才写（或内容也脏了，则一并写掉）
         do_write = _persist_dirty or (_delivery_dirty and now - _delivery_since >= 5.0)
         if do_write:
+            snap = None
             try:
                 with _lock:
                     if _persist_dirty or (_delivery_dirty and time.time() - _delivery_since >= 5.0):
-                        _persist()
+                        snap = _persist_take_locked()
             except Exception:
-                _mark_dirty()   # 写失败保留脏标记，下一轮重试
+                snap = None
+            if snap is not None:
+                try:
+                    _persist_write(snap)   # 序列化+写盘在锁外，不堵面板接口
+                except Exception:
+                    _mark_dirty()          # 写失败保留脏标记，下一轮重试
+                    _mark_delivery_dirty()
         time.sleep(1)
 
 
@@ -364,8 +388,11 @@ def set_shutdown_hook(hook) -> None:
 def flush_for_shutdown() -> None:
     """正常退出先把内存投递缓冲写入 JSONL，再把消息与 queued 状态原子落盘。"""
     fs_pusher.persist_buffer()
+    snap = None
     with _lock:
-        _persist()
+        snap = _persist_take_locked()
+    if snap is not None:
+        _persist_write(snap)
 
 
 def shutdown() -> None:
@@ -714,8 +741,11 @@ def test_familysql(body: TestBody | None = None,
 def flush_now(authorization: str | None = Header(default=None)) -> dict[str, Any]:
     _check_auth(authorization)
     result = fs_pusher.flush_now_sync()
+    snap = None
     with _lock:
-        _persist()
+        snap = _persist_take_locked()
+    if snap is not None:
+        _persist_write(snap)
     return result
 
 
@@ -730,7 +760,9 @@ def clear(authorization: str | None = Header(default=None)) -> dict[str, Any]:
         _last_ingest_at = 0
         _messages_rev += 1
         _chats_rev += 1
-        _persist()
+        snap = _persist_take_locked()
+    if snap is not None:
+        _persist_write(snap)
     return {"ok": True}
 
 
@@ -746,8 +778,11 @@ def request_shutdown(request: Request,
         raise HTTPException(status_code=503, detail="shutdown hook is not installed")
     # 先把消息与投递状态落盘（不在这里停 pusher / close session——那由
     # run_all 的 finally → bridge_app.shutdown() 统一做，保证顺序正确）。
+    snap = None
     with _lock:
-        _persist()
+        snap = _persist_take_locked()
+    if snap is not None:
+        _persist_write(snap)
     _shutdown_hook()
     return {"ok": True}
 
