@@ -47,6 +47,9 @@
   .msg .content { font-size: 13px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
   /* 图片/语音等媒体没有正文，只显示类型 + 元数据摘要；原始 XML 挂在 title 上 */
   .msg .content .media { color: #86909c; }
+  /* 引用消息（type 57 refermsg）：回复正文 + 灰底引用块，仿微信样式 */
+  .msg .content .quote { margin-top: 3px; padding: 4px 8px; border-left: 3px solid #d0d3d9; background: #f7f8fa; border-radius: 4px; color: #4e5969; font-size: 12px; line-height: 1.4; overflow: hidden; }
+  .msg .content .quote .q-name { color: #1559b3; margin-right: 6px; }
   .empty { text-align: center; color: #86909c; padding: 80px 20px; font-size: 14px; line-height: 2; }
   .empty code { background: #fff; border: 1px solid #e4e6eb; padding: 2px 6px; border-radius: 4px; font-size: 12px; }
   .loadmore { text-align: center; margin: 6px 0; }
@@ -522,6 +525,22 @@ function xmlTitle(raw) {
   const m = raw.match(/<title>([\s\S]*?)<\/title>/i);
   return m ? m[1].replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1').trim() : '';
 }
+// 引用消息的 refermsg <content> 里常混着内层 XML、CDATA（msgsource 的 atuserlist
+// 等）和被转义的标签（&lt;atusertext&gt;），直接显示就是一大坨噪声——
+// 先试提取内层 <title>，再解实体、剥标签、压平空白，只留人能读的正文。
+function cleanRefText(s) {
+  if (!s) return '';
+  if (/<\s*(msg|appmsg)\b/i.test(s)) {
+    const t = xmlTitle(s);
+    if (t) s = t;
+  }
+  return s.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, ' ')
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'").replace(/&#?\w+;/g, ' ')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
 // fmtContent 只依赖 content/type（入库后不可变），按 server_id 记忆化：
 // 媒体/应用消息的 XML 正则解析每条只跑一次，来回切会话、投递状态刷新
 // 触发重渲染时直接复用。原始 XML（title）可能几 KB，限 2000 条并淘汰最旧。
@@ -555,7 +574,17 @@ function fmtContent(m) {
     // 取不到才退化成 [类型]——整段 XML 铺在列表里既看不清也没意义
     if (/^\s*(<\?xml[^>]*>\s*)?<(msg|appmsg)\b/i.test(raw)) {
       const title = xmlTitle(raw);
-      r = title ? { html: esc(title), title: raw } : mk(`[${t || '消息'}]`);
+      const ref = raw.match(/<refermsg>([\s\S]*?)<\/refermsg>/i);
+      if (ref) {
+        // 引用消息：仿微信渲染「回复正文 + 引用块（被引用人 + 摘要）」
+        const name = (((ref[1].match(/<displayname>([\s\S]*?)<\/displayname>/i) || [])[1]) || '').trim();
+        let refText = cleanRefText((ref[1].match(/<content>([\s\S]*?)<\/content>/i) || [])[1] || '');
+        if (refText.length > 160) refText = refText.slice(0, 160) + '…';
+        const refHtml = `<div class="quote"><span class="q-name">${esc(name || '引用')}</span>${esc(refText || '[无法解析的引用内容]')}</div>`;
+        r = { html: (title ? esc(title) : '<span class="media">[引用消息]</span>') + refHtml, title: raw };
+      } else {
+        r = title ? { html: esc(title), title: raw } : mk(`[${t || '消息'}]`);
+      }
     } else {
       r = { html: esc(raw), title: '' };
     }
