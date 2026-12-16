@@ -558,17 +558,26 @@ def list_messages(response: Response, limit: int = 200, offset: int = 0,
     _check_auth(authorization)
     limit = max(1, min(limit, 2000))
     offset = max(0, offset)
-    etag = _etag("messages", _messages_rev, [limit, offset, chat, q, type])
-    response.headers["Cache-Control"] = "no-cache"
-    response.headers["ETag"] = etag
-    if if_none_match == etag:
-        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
     with _lock:
         items = list(_messages)
     items = _filter(items, chat, q, type)
     # offset 从「最新一条」往前数：offset=0 是最新窗口，翻页往更旧的方向走
     end = len(items) - offset
     window = items[max(0, end - limit):end]
+    # ETag 按视图签名而不是全局 rev：消息入库后内容不可变，客户端可见的只有
+    # 本窗口的消息 ID 与投递状态。用全局 rev 的话，任何一个会话进来一条新消息
+    # 就让所有会话的 304 全部失效——面板「连续切换会话都要重新下载整窗 JSON」
+    # 的卡顿根源。签名计算是 O(窗口条数) 的字符串拼接（≤2000，<1ms），远比
+    # 序列化整窗 JSON 便宜。
+    win_sig = "|".join(
+        f"{m.get('server_id')}:{(m.get('delivery') or {}).get('familysql', '')}"
+        for m in window
+    )
+    etag = _etag("msg", 0, [limit, offset, chat, q, type, len(items), win_sig])
+    response.headers["Cache-Control"] = "no-cache"
+    response.headers["ETag"] = etag
+    if if_none_match == etag:
+        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
     return {"total": len(items), "messages": list(reversed(window))}
 
 

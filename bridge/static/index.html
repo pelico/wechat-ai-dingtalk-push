@@ -269,6 +269,45 @@ function askToken() {
 // 「撞上 5s 轮询在途就要等它返回」（那就是切会话偶尔卡 1~3 秒的原因）。
 // 旧方案是跳过+补拉，安全但慢；被取消的旧响应由序号检查丢弃，不会串数据。
 let loadSeq = 0, inFlightAbort = null;
+
+// ---------- 会话视图快照（stale-while-revalidate）----------
+// 切换会话时先把上次该视图的渲染结果原样上屏（0 网络等待，切回来永远是
+// 即时的），再后台拉最新；服务端按视图签名回 304 时直接沿用快照。
+// 快照淘汰时必须连带删掉对应 ETag：没有快照就没有可靠的 If-None-Match
+// 依据（304 回来时 msgs 还是上一个会话的内容，会串会话）。
+const _viewCache = new Map();   // 视图键 → { msgs, lastTotal, sig, html, path }
+let currentView = '';           // 当前已上屏的视图键（相同则无需恢复快照）
+function viewKey() {
+  return (chat || '') + '\u0001' + (type || '') + '\u0001' + (q || '') + '\u0001' + pageSize;
+}
+function msgPath() {
+  return `/api/messages?limit=${pageSize}&offset=0` +
+        `&chat=${encodeURIComponent(chat)}&type=${encodeURIComponent(type)}` +
+        (q ? `&q=${encodeURIComponent(q)}` : '');
+}
+function restoreSnapshot() {
+  const snap = _viewCache.get(viewKey());
+  if (!snap) return false;
+  _viewCache.delete(viewKey());
+  _viewCache.set(viewKey(), snap);   // LRU：命中即移到最新
+  msgs = snap.msgs; lastTotal = snap.lastTotal;
+  lastMsgSig = snap.sig; lastFeedHtml = snap.html;
+  $('feed').innerHTML = snap.html;
+  $('feed').scrollTop = 0;
+  currentView = viewKey();
+  return true;
+}
+function saveSnapshot() {
+  const k = viewKey();
+  if (_viewCache.has(k)) _viewCache.delete(k);
+  _viewCache.set(k, { msgs, lastTotal, sig: lastMsgSig, html: lastFeedHtml, path: msgPath() });
+  if (_viewCache.size > 50) {
+    const oldestKey = _viewCache.keys().next().value;
+    const old = _viewCache.get(oldestKey);
+    if (old && old.path) delete _etags[old.path];
+    _viewCache.delete(oldestKey);
+  }
+}
 async function load() {
   const my = ++loadSeq;
   if (inFlightAbort) { try { inFlightAbort.abort(); } catch (e) {} }
@@ -277,12 +316,12 @@ async function load() {
   const ac = (typeof AbortController === 'function') ? new AbortController() : null;
   inFlightAbort = ac;
   const signal = ac ? { signal: ac.signal } : {};
+  // 视图变化且有快照：先原样上屏（切会话即时响应），网络到达后按需刷新
+  if (viewKey() !== currentView) restoreSnapshot();
   try {
     // 条件请求：messages/chats 未变化时服务端回 304，省掉序列化/解析与 DOM 重建；
     // stats 保持普通心跳（它还承载采集器时钟校准，需每轮拿到 server_now）。
-    const mPath = `/api/messages?limit=${pageSize}&offset=0` +
-          `&chat=${encodeURIComponent(chat)}&type=${encodeURIComponent(type)}` +
-          (q ? `&q=${encodeURIComponent(q)}` : '');
+    const mPath = msgPath();
     const cPath = '/api/chats';
     const [mr, s, ch] = await Promise.all([
       apiCond(mPath, signal), api('/api/stats', signal), apiCond(cPath, signal),
@@ -314,6 +353,8 @@ async function load() {
         render();
       }
     }
+    currentView = viewKey();
+    saveSnapshot();
     typeCounts = s.type_counts || {};
     renderChats();
     renderChips();
@@ -680,6 +721,7 @@ function beep() {
 async function clearAll() {
   if (!confirm('确定清空所有消息？（不影响微信本地数据，仅清空桥的展示缓存）')) return;
   await api('/api/messages', { method: 'DELETE' });
+  _viewCache.clear(); currentView = '';   // 各会话快照里的内容已不存在，一并作废
   maxRecv = 0; ackedRecv = 0; newCount = 0; pageSize = PAGE;
   load();
 }
