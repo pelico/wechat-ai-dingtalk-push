@@ -23,7 +23,12 @@
   .chip { font-size: 12px; padding: 4px 10px; border-radius: 12px; border: 1px solid #e4e6eb; background: #fff; cursor: pointer; color: #4e5969; }
   .chip.active { background: #e8f3ff; border-color: #1559b3; color: #1559b3; }
   main { flex: 1; display: flex; min-height: 0; }
-  aside { width: 240px; background: #fff; border-right: 1px solid #e4e6eb; overflow-y: auto; padding: 12px 0; }
+  aside { width: 250px; background: #fff; border-right: 1px solid #e4e6eb; overflow-y: auto; padding: 12px 0; }
+  .side-tools { padding: 2px 12px 8px; display: flex; flex-direction: column; gap: 6px; }
+  .side-tools input[type=search] { font-size: 12px; padding: 5px 8px; border: 1px solid #e4e6eb; border-radius: 6px; outline: none; width: 100%; }
+  .side-tools input[type=search]:focus { border-color: #1559b3; }
+  .side-chips { display: flex; gap: 6px; }
+  #poolStat { color: #86909c; font-weight: 400; letter-spacing: 0; text-transform: none; float: right; }
   aside .title { font-size: 12px; color: #86909c; padding: 8px 16px; text-transform: uppercase; letter-spacing: .5px; }
   .chat-item { padding: 10px 16px; cursor: pointer; font-size: 14px; display: flex; justify-content: space-between; gap: 8px; }
   .chat-item:hover { background: #f7f8fa; }
@@ -55,7 +60,7 @@
   button.mini { font-size: 12px; padding: 2px 10px; }
   .overlay { position: fixed; inset: 0; background: rgba(0,0,0,.35); display: flex; align-items: flex-start; justify-content: center; padding: 40px 16px; z-index: 50; }
   .overlay[hidden] { display: none; }
-  .modal { background: #fff; border-radius: 12px; width: 640px; max-width: 96vw; max-height: 86vh; overflow-y: auto; padding: 20px 24px; }
+  .modal { background: #fff; border-radius: 12px; width: 720px; max-width: 96vw; max-height: 86vh; overflow-y: auto; padding: 20px 24px; }
   .modal h2 { font-size: 16px; margin-bottom: 4px; }
   .modal .hint { font-size: 12px; color: #86909c; margin-bottom: 12px; line-height: 1.7; }
   .modal fieldset { border: 1px solid #e4e6eb; border-radius: 8px; margin-bottom: 14px; padding: 12px 14px; }
@@ -66,7 +71,10 @@
   .modal .row { display: flex; gap: 10px; }
   .modal .row > div { flex: 1; }
   .modal .check { display: flex; align-items: center; gap: 8px; font-size: 13px; padding: 3px 0; color: #1f2329; }
-  .modal .check .cnt { color: #86909c; font-size: 12px; margin-left: auto; }
+  /* 长会话名 / 长 wxid 是横向滚动条的元凶：允许收缩并省略号截断，绝不撑破弹窗 */
+  .modal .check > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: none; }
+  .modal .check > span:first-of-type { flex: 0 1 auto; }
+  .modal .check .cnt { color: #86909c; font-size: 12px; margin-left: auto; flex: 0 1 auto; }
   .modal .actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 6px; }
   .wlbox { max-height: 260px; overflow-y: auto; border: 1px solid #e4e6eb; border-radius: 6px; padding: 6px 10px; }
   .modal .tag { font-size: 11px; border-radius: 4px; padding: 1px 6px; flex: none; }
@@ -110,7 +118,14 @@
       <legend>会话白名单（勾选 = 采集并推送）</legend>
       <div class="hint">列表为发现到的全部会话（仅会话名与活跃时间，不含消息内容）。勾选的会话持续采集推送；全部不勾 = 收全部。保存即热重载，下一轮生效。</div>
       <input type="text" id="wlSearch" placeholder="搜索会话名 / wxid…" oninput="wlFilter()">
-      <div style="margin-bottom:6px"><button class="mini" onclick="wlAll(true)">全选</button> <button class="mini" onclick="wlAll(false)">清空</button></div>
+      <div style="display:flex;gap:6px;align-items:center;margin:6px 0;flex-wrap:wrap">
+        <span class="chip wl-m active" data-m="" onclick="setWlMode(this)">全部</span>
+        <span class="chip wl-m" data-m="on" onclick="setWlMode(this)">已勾选</span>
+        <span class="chip wl-m" data-m="off" onclick="setWlMode(this)">未勾选</span>
+        <span class="stat" id="wlStat" style="margin-left:auto"></span>
+        <button class="mini" onclick="wlAll(true)">全选</button>
+        <button class="mini" onclick="wlAll(false)">清空</button>
+      </div>
       <div class="wlbox" id="wlList"></div>
     </fieldset>
     <fieldset>
@@ -166,7 +181,14 @@
 </div>
 <main>
   <aside>
-    <div class="title">会话</div>
+    <div class="title">会话 <span id="poolStat"></span></div>
+    <div class="side-tools">
+      <input type="search" id="chatSearch" placeholder="搜索会话名 / wxid…" oninput="renderChats()">
+      <div class="side-chips">
+        <span class="chip active" data-cf="" onclick="setChatFilter(this)">全部</span>
+        <span class="chip" data-cf="pool" onclick="setChatFilter(this)">只看已入池</span>
+      </div>
+    </div>
     <div class="chat-item active" data-chat="" onclick="setChat('')"><span class="name">全部</span><span class="count" id="all-count">0</span></div>
     <div id="chats"></div>
   </aside>
@@ -280,27 +302,49 @@ function fmtDay(ts) {
 }
 
 let lastChatsHtml = '';   // 侧栏内容签名（无变化不重建 DOM，避免 hover/滚动被打断）
+let chatFilter = '';      // '' = 全部会话；'pool' = 只看已入池（勾选采集）的会话
 function renderChats() {
   // 左侧会话列表固定展示全量会话（服务端按最近活跃倒序），
-  // 不随右侧消息筛选变化——点任何会话都能直接切换，无需先点回「全部」
+  // 不随右侧消息筛选变化——点任何会话都能直接切换，无需先点回「全部」。
+  // 会话一多（主号几十上百个），加搜索 + 「只看已入池」两个缩小范围的手段。
   const box = $('chats');
+  const kw = ($('chatSearch').value || '').trim().toLowerCase();
+  const poolN = chatsData.filter(c => c.whitelisted).length;
+  $('poolStat').textContent = `入池 ${poolN}/${chatsData.length}`;
+  const list = chatsData.filter(c =>
+    (!chatFilter || c.whitelisted) &&
+    (!kw || String(c.name || '').toLowerCase().includes(kw) ||
+           String(c.chat_id || '').toLowerCase().includes(kw)));
+  const sig = chat + '\u0001' + chatFilter + '\u0001' + kw + '\u0001' +
+    chatsData.map(c => `${c.chat_id}\u0002${c.name}\u0002${c.count || 0}\u0002${c.whitelisted ? 1 : 0}`).join('\u0003');
   let totalCollected = 0;
-  const sig = chat + '\u0001' + chatsData.map(c => `${c.chat_id}\u0002${c.name}\u0002${c.count || 0}\u0002${c.collected ? 1 : 0}`).join('\u0003');
   for (const c of chatsData) totalCollected += c.count || 0;
   $('all-count').textContent = totalCollected;
   if (sig === lastChatsHtml) return;   // 会话列表没变化：跳过 DOM 重建
   lastChatsHtml = sig;
   box.innerHTML = '';
-  for (const c of chatsData) {
+  if (!list.length && (kw || chatFilter)) {
+    const el = document.createElement('div');
+    el.style.cssText = 'padding:10px 16px;font-size:12px;color:#86909c';
+    el.textContent = '没有匹配的会话';
+    box.appendChild(el);
+    return;
+  }
+  for (const c of list) {
     const el = document.createElement('div');
     el.className = 'chat-item' + (c.chat_id === chat ? ' active' : '');
-    const label = c.count ? String(c.count) : (c.collected ? '' : '·');
+    const label = c.count ? String(c.count) : (c.whitelisted ? '' : '·');
     el.innerHTML = `<span class="name">${esc(c.name)}</span>` +
-      `<span class="count" ${c.collected ? '' : 'style="color:#c9ccd4"'}>${esc(label)}</span>`;
-    el.title = `${c.name}（${c.chat_id}）` + (c.collected ? '' : ' · 未采集，去设置勾选');
+      `<span class="count" ${c.whitelisted ? '' : 'style="color:#c9ccd4"'}>${esc(label)}</span>`;
+    el.title = `${c.name}（${c.chat_id}）` + (c.whitelisted ? '' : ' · 未入池，去设置勾选');
     el.onclick = () => setChat(c.chat_id);
     box.appendChild(el);
   }
+}
+function setChatFilter(el) {
+  chatFilter = el.dataset.cf;
+  document.querySelectorAll('.side-chips .chip').forEach(c => c.classList.toggle('active', c === el));
+  renderChats();
 }
 function renderChips() {
   const box = $('typeChips');
@@ -586,6 +630,8 @@ async function openSettings() {
       box.appendChild(el);
     }
     $('wlSearch').value = '';
+    wlMode = '';
+    document.querySelectorAll('.wl-m').forEach(c => c.classList.toggle('active', c.dataset.m === ''));
     wlFilter();
     $('cfgPoll').value = cfg.poll_interval ?? 30;
     $('cfgSound').checked = soundOn;
@@ -605,11 +651,26 @@ async function openSettings() {
   } catch (e) { toast('打开设置失败: ' + e.message, false); }
 }
 function closeSettings() { $('settings').hidden = true; }
+let wlMode = '';  // '' = 全部；'on' = 只看已勾选；'off' = 只看未勾选
+function setWlMode(el) {
+  wlMode = el.dataset.m;
+  document.querySelectorAll('.wl-m').forEach(c => c.classList.toggle('active', c === el));
+  wlFilter();
+}
 function wlFilter() {
   const kw = ($('wlSearch').value || '').trim().toLowerCase();
+  let shown = 0, total = 0, checkedN = 0;
   document.querySelectorAll('#wlList .check').forEach(el => {
-    el.style.display = (!kw || el.textContent.toLowerCase().includes(kw)) ? '' : 'none';
+    total++;
+    const on = el.querySelector('input').checked;
+    if (on) checkedN++;
+    const show = (!kw || el.textContent.toLowerCase().includes(kw)) &&
+                 (!wlMode || (wlMode === 'on' ? on : !on));
+    el.style.display = show ? '' : 'none';
+    if (show) shown++;
   });
+  $('wlStat').textContent = `已勾选 ${checkedN}/${total}` +
+    (shown < total ? ` · 显示 ${shown}` : '');
 }
 function wlAll(v) { document.querySelectorAll('#wlList input').forEach(el => el.checked = v); }
 
@@ -736,6 +797,8 @@ async function flushNow() {
   document.addEventListener('visibilitychange', () => { if (!document.hidden) load(); });
   document.addEventListener('keydown', e => { if (e.key === 'Escape') closeSettings(); });
   $('settings').addEventListener('click', e => { if (e.target === $('settings')) closeSettings(); });
+  // 白名单勾选/取消后立即刷新「已勾选 N/M」统计与筛选视图（事件委托，重建列表也有效）
+  $('wlList').addEventListener('change', wlFilter);
 })();
 </script>
 </body>
