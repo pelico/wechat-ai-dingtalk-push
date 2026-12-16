@@ -63,7 +63,9 @@
   .modal { background: #fff; border-radius: 12px; width: 720px; max-width: 96vw; max-height: 86vh; overflow-y: auto; padding: 20px 24px; }
   .modal h2 { font-size: 16px; margin-bottom: 4px; }
   .modal .hint { font-size: 12px; color: #86909c; margin-bottom: 12px; line-height: 1.7; }
-  .modal fieldset { border: 1px solid #e4e6eb; border-radius: 8px; margin-bottom: 14px; padding: 12px 14px; }
+  .modal fieldset { border: 1px solid #e4e6eb; border-radius: 8px; margin-bottom: 14px; padding: 12px 14px; min-width: 0; }
+  /* 浏览器给 fieldset 的 UA 样式是 min-width:min-content，一行 nowrap 的长 wxid
+     就能把整个弹窗撑出横向滚动条——必须显式归零，让省略号有机会生效 */
   .modal legend { font-size: 13px; color: #4e5969; padding: 0 6px; font-weight: 600; }
   .modal label { display: block; font-size: 12px; color: #86909c; margin: 10px 0 4px; }
   .modal input[type=text], .modal input[type=number] { width: 100%; font-size: 13px; padding: 7px 10px; border: 1px solid #e4e6eb; border-radius: 6px; outline: none; }
@@ -679,9 +681,14 @@ function routeRow(r) {
   const el = document.createElement('div');
   el.className = 'route';
   const sel = new Set(r.chats || []);
-  const opts = (chatsCache || []).map(c =>
-    `<option value="${esc(c.chat_id)}"${sel.has(c.chat_id) ? ' selected' : ''}>` +
-    `${esc(c.name)}${c.name === c.chat_id ? '' : '（' + esc(c.chat_id) + '）'}</option>`).join('');
+  // option 文本截断：超长会话名/wxid 会让下拉内部出现横向滚动（option 不可省略号）
+  const opt = (s, n) => (s.length > n ? s.slice(0, n) + '…' : s);
+  const opts = (chatsCache || []).map(c => {
+    const nm = opt(String(c.name || ''), 20);
+    const cid = opt(String(c.chat_id || ''), 26);
+    return `<option value="${esc(c.chat_id)}"${sel.has(c.chat_id) ? ' selected' : ''}>` +
+      `${esc(nm)}${c.name === c.chat_id ? '' : '（' + esc(cid) + '）'}</option>`;
+  }).join('');
   el.innerHTML = `
     <div class="row">
       <div><label>名称（唯一，如 家庭 / 工作）</label><input type="text" class="r-name" maxlength="32" value="${esc(r.name || '')}" placeholder="家庭"></div>
