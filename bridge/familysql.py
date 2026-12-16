@@ -549,7 +549,9 @@ class FamilysqlPusher:
         self._cfg_cache: tuple[float, dict[str, Any]] | None = None
         # 按端故障退避：target → 该端持续不可达后的冷却截止时间戳（epoch 秒）。
         # 冷却期内该端直接落盘排队，不再每条新消息都去等 15s 超时（故障放大）。
+        # _fail_streak：连续失败轮次（成功即归零），退避指数按它算，与累计失败条数无关。
         self._cooldown: dict[str, float] = {}
+        self._fail_streak: dict[str, int] = {}
         # 连接复用：requests.Session 维持 HTTP keep-alive（HTTPS 含 TLS 会话复用）。
         # 只在 _drain_lock 串行保护的投递路径里使用，避免跨线程并发复用同一连接。
         self._session = requests.Session() if requests is not None else None
@@ -711,7 +713,22 @@ class FamilysqlPusher:
         self._cooldown[target] = time.time() + seconds
 
     def _clear_cooldown(self, target: str) -> None:
+        """投递成功：清冷却并把连续失败轮次归零。
+
+        退避指数必须按「连续失败轮次」算而不是按累计失败条数——
+        后者永不重置，运行久了任何一次瞬时失败都会直接进 10 分钟冷却，
+        远端明明正常却要排队等 10 分钟才重投。
+        """
         self._cooldown.pop(target, None)
+        self._fail_streak.pop(target, None)
+
+    def _bump_cooldown(self, target: str) -> float:
+        """投递失败：连续失败轮次 +1，按 30s→60s→…→600s 封顶设置冷却。"""
+        streak = self._fail_streak.get(target, 0) + 1
+        self._fail_streak[target] = streak
+        seconds = min(30 * (2 ** min(streak - 1, 6)), 600)
+        self._set_cooldown(target, seconds)
+        return seconds
 
     def _save_to_queue(self, target: str, buf: list[tuple[str, dict]]) -> None:
         """投递失败：按端追加磁盘队列（jsonl 一行一条），**每端各自**丢最旧。"""
@@ -796,7 +813,7 @@ class FamilysqlPusher:
                     self.last_error = f"[{label}] {error}"
                     # 进入退避：连续失败时按指数拉长冷却（30s→60s→120s…封顶 10 分钟），
                     # 避免每条新消息都触发一次 15s 网络超时（故障放大）。
-                    self._set_cooldown(target, min(30 * (2 ** min(self._bt(target)["failed"], 6)), 600))
+                    self._bump_cooldown(target)
                     # 失败时把**该端整个桶**落盘，而不是只落这一批：
                     # 反正是「失败即停该端」，留在内存里的那几条等不到下次 drain，
                     # 进程一退出就丢了；落盘后重投顺序也不变。
@@ -898,7 +915,7 @@ class FamilysqlPusher:
                 except Exception as e:
                     error = str(e)[:200]
                     self.last_error = f"[{label}] {error}"
-                    self._set_cooldown(target, min(30 * (2 ** min(self._bt(target)["failed"], 6)), 600))
+                    self._bump_cooldown(target)
                     for key, _, _t in batch:
                         self._on_status(key, target, "queued", f"重投失败（{label}）: {error}")
                     errors.append(f"{label}: {error}")
