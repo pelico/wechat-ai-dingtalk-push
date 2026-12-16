@@ -330,12 +330,21 @@ async function load() {
 function esc(s) { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 // 时间格式化带缓存：toLocaleString('zh-CN') 单次约 140µs，500 条消息每轮要调 1000 次
 // （≈140ms/5s）。时间戳 → 字符串是不可变映射，按 ts 缓存后同一条消息只格式化一次。
+// 超限时只淘汰最旧的 1/4——原来整表 clear() 会让下一次渲染 500 条全部缓存未命中
+// （同步卡 100ms+），采集持续进来新时间戳时缓存反复「填满→清空」，越用越卡。
 const _tCache = new Map(), _dCache = new Map();
+function _evictOld(cache, n) {
+  let k = 0;
+  for (const key of cache.keys()) {   // 注意：for...of Map 迭代的是条目，必须 .keys()
+    cache.delete(key);
+    if (++k >= n) break;
+  }
+}
 function fmtTime(ts) {
   if (!ts) return '';
   let v = _tCache.get(ts);
   if (v === undefined) {
-    if (_tCache.size > 4000) _tCache.clear();
+    if (_tCache.size > 4000) _evictOld(_tCache, 1000);
     v = new Date(ts * 1000).toLocaleString('zh-CN', {hour12:false});
     _tCache.set(ts, v);
   }
@@ -345,7 +354,7 @@ function fmtDay(ts) {
   if (!ts) return '';
   let v = _dCache.get(ts);
   if (v === undefined) {
-    if (_dCache.size > 4000) _dCache.clear();
+    if (_dCache.size > 4000) _evictOld(_dCache, 1000);
     v = new Date(ts * 1000).toLocaleDateString('zh-CN', {month:'long', day:'numeric', weekday:'short'});
     _dCache.set(ts, v);
   }
@@ -513,34 +522,49 @@ function xmlTitle(raw) {
   const m = raw.match(/<title>([\s\S]*?)<\/title>/i);
   return m ? m[1].replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1').trim() : '';
 }
+// fmtContent 只依赖 content/type（入库后不可变），按 server_id 记忆化：
+// 媒体/应用消息的 XML 正则解析每条只跑一次，来回切会话、投递状态刷新
+// 触发重渲染时直接复用。原始 XML（title）可能几 KB，限 2000 条并淘汰最旧。
+const _fcCache = new Map();
 function fmtContent(m) {
+  const sid = m.server_id;
+  if (sid !== undefined && sid !== null && sid !== '') {
+    const hit = _fcCache.get(sid);
+    if (hit) return hit;
+  }
   const raw = String(m.content || '');
   const t = String(m.type || '');
   const mk = (s) => ({ html: `<span class="media">${esc(s)}</span>`, title: raw });
+  let r;
   if (t === '语音') {
     const ms = parseInt(attrOf(raw, 'voicelength'), 10) || 0;
-    if (!ms) return mk('[语音]');
-    return mk(`[语音 ${ms >= 1000 ? (ms / 1000).toFixed(ms % 1000 ? 1 : 0) : ms}″]`);
-  }
-  if (t === '图片') {
+    r = !ms ? mk('[语音]')
+        : mk(`[语音 ${ms >= 1000 ? (ms / 1000).toFixed(ms % 1000 ? 1 : 0) : ms}″]`);
+  } else if (t === '图片') {
     const w = attrOf(raw, 'cdnthumbwidth') || attrOf(raw, 'cdnhdwidth');
     const h = attrOf(raw, 'cdnthumbheight') || attrOf(raw, 'cdnhdheight');
     const sz = fmtSize(parseInt(attrOf(raw, 'length'), 10) || 0);
-    return mk(`[图片${w && h ? ' ' + w + '×' + h : ''}${sz ? ' · ' + sz : ''}]`);
-  }
-  if (t === '视频' || t === '视频号') {
+    r = mk(`[图片${w && h ? ' ' + w + '×' + h : ''}${sz ? ' · ' + sz : ''}]`);
+  } else if (t === '视频' || t === '视频号') {
     const pl = parseInt(attrOf(raw, 'playlength'), 10) || 0;
-    return mk(`[视频${pl ? ' ' + pl + '″' : ''}]`);
+    r = mk(`[视频${pl ? ' ' + pl + '″' : ''}]`);
+  } else if (t === '表情' || t === '表情包' || t === '动画表情') {
+    r = mk('[表情]');
+  } else {
+    // 其余类型若是 XML（引用/链接/文件/小程序…），优先取 <title> 里的正文，
+    // 取不到才退化成 [类型]——整段 XML 铺在列表里既看不清也没意义
+    if (/^\s*(<\?xml[^>]*>\s*)?<(msg|appmsg)\b/i.test(raw)) {
+      const title = xmlTitle(raw);
+      r = title ? { html: esc(title), title: raw } : mk(`[${t || '消息'}]`);
+    } else {
+      r = { html: esc(raw), title: '' };
+    }
   }
-  if (t === '表情' || t === '表情包' || t === '动画表情') return mk('[表情]');
-  // 其余类型若是 XML（引用/链接/文件/小程序…），优先取 <title> 里的正文，
-  // 取不到才退化成 [类型]——整段 XML 铺在列表里既看不清也没意义
-  if (/^\s*(<\?xml[^>]*>\s*)?<(msg|appmsg)\b/i.test(raw)) {
-    const title = xmlTitle(raw);
-    if (title) return { html: esc(title), title: raw };
-    return mk(`[${t || '消息'}]`);
+  if (sid !== undefined && sid !== null && sid !== '') {
+    if (_fcCache.size > 2000) _evictOld(_fcCache, 500);
+    _fcCache.set(sid, r);
   }
-  return { html: esc(raw), title: '' };
+  return r;
 }
 // 消息轻量签名：server_id + 投递状态/详情。消息入库后内容不可变，唯一会变的
 // 显示字段是投递状态——签名没变就跳过 render()，避免「采集进来的是 B 会话的
