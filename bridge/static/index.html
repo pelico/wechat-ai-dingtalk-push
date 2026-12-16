@@ -612,10 +612,15 @@ function fmtContent(m) {
     r = mk('[表情]');
   } else {
     // 其余类型若是 XML（引用/链接/文件/小程序…），优先取 <title> 里的正文，
-    // 取不到才退化成 [类型]——整段 XML 铺在列表里既看不清也没意义
-    if (/^\s*(<\?xml[^>]*>\s*)?<(msg|appmsg)\b/i.test(raw)) {
-      const title = xmlTitle(raw);
-      const ref = raw.match(/<refermsg>([\s\S]*?)<\/refermsg>/i);
+    // 取不到才退化成 [类型]——整段 XML 铺在列表里既看不清也没意义。
+    // 注意：微信 4.x 群聊的 XML 消息 content 开头带「发送者 wxid:\n」前缀，
+    // 不能只匹配开头，要在任意位置找 XML 起点（前缀里的 wxid 已在 meta 行显示）。
+    // 用 <appmsg 而不是 <msg 做判据：普通文本里出现 "<msg>" 字样不会误判成 XML。
+    const xmlAt = raw.search(/<\?xml|<appmsg[\s>]/i);
+    if (xmlAt >= 0) {
+      const xmlPart = raw.slice(xmlAt);
+      const title = xmlTitle(xmlPart);
+      const ref = xmlPart.match(/<refermsg>([\s\S]*?)<\/refermsg>/i);
       if (ref) {
         // 引用消息：仿微信渲染「回复正文 + 引用块（被引用人 + 摘要）」
         const name = (((ref[1].match(/<displayname>([\s\S]*?)<\/displayname>/i) || [])[1]) || '').trim();
