@@ -323,6 +323,12 @@ def invalidate_config_cache(data_dir: str | Path) -> None:
     _cfg_read_cache.pop(str(Path(data_dir)), None)
 
 
+# 配置写串行锁：启动时 worker 线程与「首次读配置」可能同时写 config.json
+# （都不存在 → 各自 save_config 写默认值）。Windows 上 os.replace 目标被另一
+# 线程同时替换会 PermissionError，这里强制串行，消除启动竞态。
+_config_write_lock = threading.Lock()
+
+
 def save_config(data_dir: str | Path, cfg: dict[str, Any]) -> dict[str, Any]:
     """校验 + 原子写回（tmp + os.replace）。返回规整后的配置。"""
     merged = {**DEFAULTS, **{k: cfg.get(k, DEFAULTS[k]) for k in DEFAULTS}}
@@ -366,10 +372,13 @@ def save_config(data_dir: str | Path, cfg: dict[str, Any]) -> dict[str, Any]:
     merged["route_default"] = rd
     p = config_path(data_dir)
     p.parent.mkdir(parents=True, exist_ok=True)
-    # 临时名带进程/线程标识：两个保存请求并发时固定 .tmp 会互相占用（Windows WinError 32）
-    tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    tmp.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, p)
+    # 写盘全程持锁：启动时 worker 线程与首次读配置会并发 save_config（都写默认值），
+    # Windows 上 os.replace 目标被另一线程同时替换会 PermissionError，必须串行。
+    with _config_write_lock:
+        # 临时名带进程/线程标识：两个保存请求并发时固定 .tmp 会互相占用（Windows WinError 32）
+        tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, p)
     return merged
 
 
@@ -538,18 +547,28 @@ class FamilysqlPusher:
         # 配置缓存（TTL 1 秒）：入库时每条消息都要判断「是否已配置/批量多大」，
         # 原来每条都读一次 config.json（约 0.2ms × N）。面板保存后 ≤1 秒生效。
         self._cfg_cache: tuple[float, dict[str, Any]] | None = None
+        # 按端故障退避：target → 该端持续不可达后的冷却截止时间戳（epoch 秒）。
+        # 冷却期内该端直接落盘排队，不再每条新消息都去等 15s 超时（故障放大）。
+        self._cooldown: dict[str, float] = {}
+        # 连接复用：requests.Session 维持 HTTP keep-alive（HTTPS 含 TLS 会话复用）。
+        # 只在 _drain_lock 串行保护的投递路径里使用，避免跨线程并发复用同一连接。
+        self._session = requests.Session() if requests is not None else None
         self._thread = threading.Thread(target=self._worker, daemon=True, name="familysql-push")
         self._thread.start()
 
     # ---- 状态与入队 ----
 
     def _cfg(self, ttl: float = 1.0) -> dict[str, Any]:
-        """带 TTL 的配置读取：热重载延迟 ≤ttl 秒，换来批量入库不再每行读一次文件。"""
+        """带 TTL 的配置读取：热重载延迟 ≤ttl 秒，换来批量入库不再每行读一次文件。
+
+        底层用 load_config_cached（按文件 mtime/size 缓存）：worker 每 2 秒醒一次，
+        原来每次都会真正读 config.json（每天约 4.3 万次），现在文件没变时零读盘。
+        """
         now = time.time()
         c = self._cfg_cache
         if c is not None and now - c[0] < ttl:
             return c[1]
-        cfg = load_config(self.data_dir)
+        cfg = load_config_cached(self.data_dir)
         self._cfg_cache = (now, cfg)
         return cfg
 
@@ -576,6 +595,7 @@ class FamilysqlPusher:
         """面板保存配置后立即失效缓存：否则 TTL 内的消息会按旧配置判定为
         「未启用」而不投递，那批消息不会再补（delivery 标 off）。"""
         self._cfg_cache = None
+        invalidate_config_cache(self.data_dir)
 
     def targets_for(self, item: dict[str, Any]) -> list[str]:
         """该消息的目标端（也供 /api/chats 展示归属，避免面板自己再算一遍）。"""
@@ -600,6 +620,31 @@ class FamilysqlPusher:
         if wake:
             self._wake.set()
         return targets
+
+    def enqueue_to_targets(self, key: str, item: dict[str, Any],
+                           targets: list[str]) -> list[str]:
+        """把消息按**指定**端入桶（重启恢复 pending 用：只投原目标，不按当前
+        分流配置重新判定，避免重启后改了分流导致扩大/缩小投递范围）。
+
+        返回实际入桶的端列表。端名空串 = 默认端。"""
+        if not targets:
+            return []
+        self.stats["received"] += 1
+        cfg = self._cfg()
+        need = max(1, int(cfg["inbox_batch_size"]))
+        wake = False
+        ok: list[str] = []
+        with self._lock:
+            for t in targets:
+                bucket = self._buf.setdefault(t, [])
+                bucket.append((key, item))
+                self._buf_since.setdefault(t, time.time())
+                ok.append(t)
+                if len(bucket) >= need:
+                    wake = True
+        if wake:
+            self._wake.set()
+        return ok
 
     def buffer_size(self) -> int:
         with self._lock:
@@ -647,10 +692,26 @@ class FamilysqlPusher:
         if not url:
             # 兜底：路由被删且顶层也没地址，宁可报错落盘也不要 POST 到 "/api/inbox"
             raise RuntimeError(f"端「{target_label(target)}」没有配置地址")
-        resp = requests.post(f"{url}/api/inbox", json=items,
-                             headers=self._headers(target), timeout=15)
+        # 连接复用：优先用共享 Session（keep-alive + TLS 复用），
+        # 降级回 requests.post（例如测试环境没装 requests 时已在 drain 前拦掉）。
+        if self._session is not None:
+            resp = self._session.post(f"{url}/api/inbox", json=items,
+                                      headers=self._headers(target), timeout=15)
+        else:  # pragma: no cover - requests 缺失时 drain 已提前返回
+            resp = requests.post(f"{url}/api/inbox", json=items,
+                                 headers=self._headers(target), timeout=15)
         resp.raise_for_status()
         return resp.json() or {}
+
+    def _in_cooldown(self, target: str) -> bool:
+        """该端是否处于失败退避期（期间直接落盘，不再反复等超时）。"""
+        return time.time() < self._cooldown.get(target, 0.0)
+
+    def _set_cooldown(self, target: str, seconds: float) -> None:
+        self._cooldown[target] = time.time() + seconds
+
+    def _clear_cooldown(self, target: str) -> None:
+        self._cooldown.pop(target, None)
 
     def _save_to_queue(self, target: str, buf: list[tuple[str, dict]]) -> None:
         """投递失败：按端追加磁盘队列（jsonl 一行一条），**每端各自**丢最旧。"""
@@ -699,6 +760,25 @@ class FamilysqlPusher:
         with self._lock:
             targets = list(self._buf.keys())
         for target in targets:
+            label = target_label(target)
+            # 故障退避：该端刚失败过且还在冷却期，不再每条新消息都等 15s 超时。
+            # 但缓冲里的旧条目已落盘到队列，这里直接把「新入队」也落盘排队，
+            # 交给 20s 一次的队列扫描在退避结束后统一重投。
+            if self._in_cooldown(target):
+                with self._lock:
+                    pending = list(self._buf.get(target) or [])
+                if pending:
+                    self._save_to_queue(target, pending)
+                    self._drop_from_bucket(target, pending)
+                    for key, _ in pending:
+                        self._on_status(key, target, "queued",
+                                        f"目标端退避中（{label}），落盘等待重投")
+                    self.stats["failed"] += len(pending)
+                    bt = self._bt(target)
+                    bt["failed"] += len(pending)
+                    bt["queued"] += len(pending)
+                    queued += len(pending)
+                continue
             while True:
                 with self._lock:
                     batch = (self._buf.get(target) or [])[:batch_size]
@@ -714,6 +794,9 @@ class FamilysqlPusher:
                 except Exception as e:
                     error = str(e)[:200]
                     self.last_error = f"[{label}] {error}"
+                    # 进入退避：连续失败时按指数拉长冷却（30s→60s→120s…封顶 10 分钟），
+                    # 避免每条新消息都触发一次 15s 网络超时（故障放大）。
+                    self._set_cooldown(target, min(30 * (2 ** min(self._bt(target)["failed"], 6)), 600))
                     # 失败时把**该端整个桶**落盘，而不是只落这一批：
                     # 反正是「失败即停该端」，留在内存里的那几条等不到下次 drain，
                     # 进程一退出就丢了；落盘后重投顺序也不变。
@@ -731,6 +814,8 @@ class FamilysqlPusher:
                     queued += len(pending)
                     errors.append(f"{label}: {error}")
                     break  # 只停该端，其他端继续
+                # 投递成功：清除该端退避，恢复即时投递
+                self._clear_cooldown(target)
                 self._drop_from_bucket(target, batch)
                 # familysql 会回传 invalid_ids：这些条目永久无效（时间戳解析不了、
                 # kind 不认识…），重试没有意义。必须如实标失败——否则面板显示
@@ -800,6 +885,10 @@ class FamilysqlPusher:
             if not has_route(cfg, target):
                 # 路由被删/改名：回退默认端（endpoint 已兜底），但要在状态里说清楚
                 label += "（原路由已不存在，改投默认端）"
+            # 退避期内不重投该端：20s 一次的队列扫描会不断尝试，
+            # 若不加冷却，每条待投都会串行等 15s 超时，CPU/网络等待被反复放大。
+            if self._in_cooldown(target):
+                continue
             for i in range(0, len(items), batch_size):
                 batch = items[i:i + batch_size]
                 if not batch:
@@ -809,10 +898,12 @@ class FamilysqlPusher:
                 except Exception as e:
                     error = str(e)[:200]
                     self.last_error = f"[{label}] {error}"
+                    self._set_cooldown(target, min(30 * (2 ** min(self._bt(target)["failed"], 6)), 600))
                     for key, _, _t in batch:
                         self._on_status(key, target, "queued", f"重投失败（{label}）: {error}")
                     errors.append(f"{label}: {error}")
                     break   # 只停该端
+                self._clear_cooldown(target)
                 invalid = set(res.get("invalid_ids") or [])
                 for key, item, _t in batch:
                     if item.get("source_id") in invalid:
@@ -919,5 +1010,40 @@ class FamilysqlPusher:
             self._wake.wait(timeout=2)
 
     def shutdown(self) -> None:
+        """停止后台 worker：置停止位唤醒，等它退出（不在这里 drain，
+        否则远端不可达时会在退出路径上卡 15s×N 次超时，把停止流程拖死）。
+
+        缓冲持久化由 persist_buffer() 单独负责（stop 流程先调它）。
+        """
         self._stop = True
         self._wake.set()
+        try:
+            self._thread.join(timeout=3)
+        except Exception:
+            pass
+
+    def persist_buffer(self) -> None:
+        """把内存投递缓冲里尚未投出的消息落盘到队列（优雅停止用）。
+
+        不在退出时发网络（远端不可达会卡住停止）；只把 pending 从内存搬到
+        JSONL，重启后由队列扫描自动重投。下一条新消息（或 flush-now）也会触发。
+        """
+        if self._session is not None:
+            try:
+                self._session.close()
+            except Exception:
+                pass
+        # 与 worker 的 drain 抢同一把锁：避免「正在 drain 写队列」与「这里写队列」
+        # 并发 os.replace 同一文件（Windows PermissionError / 覆盖丢行）。
+        with self._drain_lock:
+            with self._lock:
+                targets = list(self._buf.keys())
+                snapshot = {t: list(self._buf.get(t) or []) for t in targets}
+            for target, buf in snapshot.items():
+                if not buf:
+                    continue
+                self._save_to_queue(target, buf)
+                self._drop_from_bucket(target, buf)
+                for key, _ in buf:
+                    self._on_status(key, target, "queued",
+                                    f"停止时缓冲落盘（{target_label(target)}），重启后重投")

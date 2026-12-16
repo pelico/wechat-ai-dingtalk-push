@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import atexit
+import hashlib
 import json
 import os
 import secrets
@@ -18,8 +19,8 @@ from collections import Counter, deque
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Header
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Header, Request
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -72,6 +73,8 @@ _messages: deque[dict[str, Any]] = deque(maxlen=MAX_MESSAGES)
 _seen: set[str] = set()
 _by_key: dict[str, dict[str, Any]] = {}  # 去重键 → 消息 dict（与 _messages 同步增删）
 _last_ingest_at: int = 0  # 采集器最近一次成功推送的时间（心跳）
+_messages_rev = 0                 # 内容或投递状态变化才递增，供 If-None-Match 短路
+_chats_rev = 0                    # 消息聚合、会话元数据或分流配置变化时递增
 
 
 def _key(m: dict[str, Any]) -> str:
@@ -207,7 +210,7 @@ def ingest_sessions(items: list[dict[str, Any]],
     status：采集器运行状态（pid / 启动时间 / 密钥提取统计），每轮覆盖——
     它的存在本身就是采集器的「真心跳」（无论有无新消息，每轮必报）。
     """
-    global _collector_status, _last_status_at
+    global _collector_status, _last_status_at, _chats_rev
     changed = False
     with _lock:
         if isinstance(status, dict) and status:
@@ -233,6 +236,7 @@ def ingest_sessions(items: list[dict[str, Any]],
                 cur["last_time"] = lt
                 changed = True
         if changed:
+            _chats_rev += 1
             _sessions_persist_locked()
     return {"ok": True, "sessions": len(_sessions), "changed": changed}
 
@@ -262,23 +266,29 @@ def _summarize_delivery(targets: dict[str, str]) -> str:
 def _on_delivery_status(key: str, target: str, status: str, detail: str) -> None:
     """pusher 线程回调：按 key + 端更新投递状态（内存即时生效，落盘由节流线程负责）。
 
-    用 _by_key 映射 O(1) 定位消息，不再倒序线性扫描整个窗口。
+    消息已滑出窗口、或回调没有实际改变内容时不置脏，避免旧队列重投白白重写整个 JSON。
     """
+    global _messages_rev
     label = target or "默认"
     with _lock:
         m = _by_key.get(key)
-        if m is not None:
-            d = m.get("delivery") or {}
-            tmap = dict(d.get("targets") or {})
-            tmap[label] = status
-            if status == "ok":
-                done = [k for k, v in tmap.items() if v == "ok"]
-                text = "已投递 " + "、".join(done)
-            else:
-                text = detail
-            m["delivery"] = {"familysql": _summarize_delivery(tmap),
-                             "detail": text[:200], "targets": tmap}
-    _mark_delivery_dirty()
+        if m is None:
+            return
+        d = m.get("delivery") or {}
+        tmap = dict(d.get("targets") or {})
+        tmap[label] = status
+        if status == "ok":
+            done = [k for k, v in tmap.items() if v == "ok"]
+            text = "已投递 " + "、".join(done)
+        else:
+            text = detail
+        delivery = {"familysql": _summarize_delivery(tmap),
+                    "detail": text[:200], "targets": tmap}
+        if delivery == d:
+            return
+        m["delivery"] = delivery
+        _messages_rev += 1
+        _mark_delivery_dirty()
 
 
 def _persist_loop() -> None:
@@ -303,7 +313,66 @@ def _persist_loop() -> None:
 
 
 fs_pusher = fs.FamilysqlPusher(DATA_DIR, _on_delivery_status)
+
+
+def _recover_pending_deliveries() -> int:
+    """重启后补回崩溃/强杀时仍在内存缓冲里的消息。
+
+    queued 已在 JSONL，由 pusher 自动重投；这里只恢复 pending，且只恢复原目标端，
+    不因重启后的分流配置变化而扩大投递范围。下游按 source_id 幂等去重。
+    """
+    if not fs_pusher.configured():
+        return 0
+    with _lock:
+        pending = []
+        for m in _messages:
+            d = m.get("delivery") or {}
+            if d.get("familysql") != "pending":
+                continue
+            labels = [label for label, status in (d.get("targets") or {}).items()
+                      if status == "pending"]
+            pending.append((_key(m), m, labels))
+    recovered = 0
+    for key, m, labels in pending:
+        item = fs.build_inbox_item(m)
+        if item is None:
+            continue
+        targets = ["" if label == "默认" else label for label in labels]
+        if targets:
+            recovered += len(fs_pusher.enqueue_to_targets(key, item, targets))
+        else:
+            # 兼容旧版没有 targets 明细的 pending 消息。
+            recovered += len(fs_pusher.enqueue(key, item))
+    if recovered:
+        print(f"[info] 已恢复 {recovered} 条重启前待投递消息", flush=True)
+    return recovered
+
+
+_recover_pending_deliveries()
 threading.Thread(target=_persist_loop, daemon=True, name="bridge-persist").start()
+
+
+_shutdown_hook = None
+
+
+def set_shutdown_hook(hook) -> None:
+    """由 run_all 注入：停止采集循环并让 uvicorn 退出。"""
+    global _shutdown_hook
+    _shutdown_hook = hook
+
+
+def flush_for_shutdown() -> None:
+    """正常退出先把内存投递缓冲写入 JSONL，再把消息与 queued 状态原子落盘。"""
+    fs_pusher.persist_buffer()
+    with _lock:
+        _persist()
+
+
+def shutdown() -> None:
+    """完整优雅关闭：先停 worker（置停止位并 join，避免其继续用已关闭的
+    Session 投递），再把残留缓冲落盘、最后落盘消息。幂等，可重复调用。"""
+    fs_pusher.shutdown()
+    flush_for_shutdown()
 
 
 def config_public() -> dict[str, Any]:
@@ -393,7 +462,7 @@ def ingest_messages(messages: list[dict[str, Any]], source: str = "") -> dict[st
     去重（shard:user:sort_seq）→ 打 received_at 时间戳 → 置脏（后台合并落盘）→
     刷新心跳。窗口满时同步淘汰被挤出消息的去重键，保证 _seen 不随运行时长膨胀。
     """
-    global _last_ingest_at
+    global _last_ingest_at, _messages_rev, _chats_rev
     added = 0
     with _lock:
         for m in messages:
@@ -412,6 +481,8 @@ def ingest_messages(messages: list[dict[str, Any]], source: str = "") -> dict[st
             _init_delivery(m, k)
             added += 1
         if added:
+            _messages_rev += 1
+            _chats_rev += 1
             _mark_dirty()   # 由 persist 线程合并落盘（每批全量重写 1MB 太浪费）
         if messages:
             _last_ingest_at = int(time.time())
@@ -422,6 +493,13 @@ def ingest_messages(messages: list[dict[str, Any]], source: str = "") -> dict[st
 def ingest(body: PushBody, authorization: str | None = Header(default=None)) -> dict[str, Any]:
     _check_auth(authorization)
     return ingest_messages(body.messages, body.source)
+
+
+def _etag(kind: str, rev: int, parts: list[Any]) -> str:
+    """revision + 查询条件生成弱验证器；进程内递增，浏览器重启不沿用旧值。"""
+    raw = json.dumps(parts, ensure_ascii=False, separators=(",", ":"))
+    digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+    return f'W/"{kind}-{rev}-{digest}"'
 
 
 def _filter(items: list[dict[str, Any]], chat: str | None,
@@ -446,12 +524,18 @@ def _filter(items: list[dict[str, Any]], chat: str | None,
 
 
 @app.get("/api/messages")
-def list_messages(limit: int = 200, offset: int = 0, chat: str | None = None,
-                  q: str | None = None, type: str | None = None,
-                  authorization: str | None = Header(default=None)) -> dict[str, Any]:
+def list_messages(response: Response, limit: int = 200, offset: int = 0,
+                  chat: str | None = None, q: str | None = None, type: str | None = None,
+                  authorization: str | None = Header(default=None),
+                  if_none_match: str | None = Header(default=None, alias="If-None-Match")) -> Any:
     _check_auth(authorization)
     limit = max(1, min(limit, 2000))
     offset = max(0, offset)
+    etag = _etag("messages", _messages_rev, [limit, offset, chat, q, type])
+    response.headers["Cache-Control"] = "no-cache"
+    response.headers["ETag"] = etag
+    if if_none_match == etag:
+        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
     with _lock:
         items = list(_messages)
     items = _filter(items, chat, q, type)
@@ -466,17 +550,21 @@ def stats(authorization: str | None = Header(default=None)) -> dict[str, Any]:
     _check_auth(authorization)
     with _lock:
         items = list(_messages)
-        chat_counter = Counter(str(m.get("user_name") or m.get("user") or "?") for m in items)
-        types = Counter(str(m.get("type") or "?") for m in items)
+        chat_counter = Counter()
+        types = Counter()
+        pending = fs_queued_msgs = fs_failed_msgs = 0
+        for m in items:
+            chat_counter[str(m.get("user_name") or m.get("user") or "?")] += 1
+            types[str(m.get("type") or "?")] += 1
+            ds = (m.get("delivery") or {}).get("familysql")
+            if ds in ("pending", "queued"):
+                pending += 1
+            if ds == "queued":
+                fs_queued_msgs += 1
+            elif ds == "failed":
+                fs_failed_msgs += 1
         last = _last_ingest_at
-        pending = sum(1 for m in items
-                      if (m.get("delivery") or {}).get("familysql") in ("pending", "queued"))
-        # 面板「失败」必须按消息当前状态数出来，不能直接用 pusher 的 attempts 计数：
-        # 投递失败时 attempts += 1 并把消息标 queued，重投成功后再把消息改成 ok，
-        # attempts 却永不回退 —— 于是「失败 1」会永远挂在那里，而列表里一条失败都没有。
-        _ds = [(m.get("delivery") or {}).get("familysql") for m in items]
-        fs_queued_msgs = sum(1 for d in _ds if d == "queued")
-        fs_failed_msgs = sum(1 for d in _ds if d == "failed")
+        # 面板「失败」按消息当前状态计数；累计 attempts 失败不会在重投成功后回退。
     cfg = fs.load_config_cached(DATA_DIR)   # 面板倒计时需要知道当前轮询间隔
     return {
         "total": len(items),
@@ -527,10 +615,16 @@ def sessions_upsert(body: SessionsBody, authorization: str | None = Header(defau
 
 
 @app.get("/api/chats")
-def chats(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+def chats(response: Response, authorization: str | None = Header(default=None),
+          if_none_match: str | None = Header(default=None, alias="If-None-Match")) -> Any:
     """会话列表（面板白名单编辑用）：已采集会话 + 会话发现到的未采集会话，
     按最近活跃倒序，附白名单状态与采集标记。"""
     _check_auth(authorization)
+    etag = _etag("chats", _chats_rev, [])
+    response.headers["Cache-Control"] = "no-cache"
+    response.headers["ETag"] = etag
+    if if_none_match == etag:
+        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
     cfg = fs.load_config_cached(DATA_DIR)
     wl = set(cfg["whitelist"])
     with _lock:
@@ -576,6 +670,7 @@ def get_config(authorization: str | None = Header(default=None)) -> dict[str, An
 
 @app.post("/api/config")
 def set_config(body: ConfigBody, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    global _chats_rev
     _check_auth(authorization)
     current = fs.load_config(DATA_DIR)
     patch = {k: v for k, v in body.model_dump().items() if v is not None}
@@ -604,6 +699,7 @@ def set_config(body: ConfigBody, authorization: str | None = Header(default=None
         raise HTTPException(status_code=400, detail=str(e))
     fs.invalidate_config_cache(DATA_DIR)   # 读缓存显式失效（save_config 的 os.replace 已改 mtime，双保险）
     fs_pusher.invalidate_cfg()   # 保存即生效，不等 1s 缓存过期
+    _chats_rev += 1              # 白名单/分流展示已变化，下一次 /api/chats 不能回 304
     return {"ok": True, "config": config_public()}
 
 
@@ -625,14 +721,34 @@ def flush_now(authorization: str | None = Header(default=None)) -> dict[str, Any
 
 @app.delete("/api/messages")
 def clear(authorization: str | None = Header(default=None)) -> dict[str, Any]:
-    global _messages, _seen, _by_key, _last_ingest_at
+    global _messages, _seen, _by_key, _last_ingest_at, _messages_rev, _chats_rev
     _check_auth(authorization)
     with _lock:
         _messages = deque(maxlen=MAX_MESSAGES)
         _seen = set()
         _by_key = {}
         _last_ingest_at = 0
+        _messages_rev += 1
+        _chats_rev += 1
         _persist()
+    return {"ok": True}
+
+
+@app.post("/api/shutdown")
+def request_shutdown(request: Request,
+                     authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    """仅供本机停止脚本使用：先落盘，再通知 run_all 优雅退出。"""
+    client = request.client.host if request.client else ""
+    if not _is_loopback(client):
+        raise HTTPException(status_code=403, detail="shutdown is loopback-only")
+    _check_auth(authorization)
+    if _shutdown_hook is None:
+        raise HTTPException(status_code=503, detail="shutdown hook is not installed")
+    # 先把消息与投递状态落盘（不在这里停 pusher / close session——那由
+    # run_all 的 finally → bridge_app.shutdown() 统一做，保证顺序正确）。
+    with _lock:
+        _persist()
+    _shutdown_hook()
     return {"ok": True}
 
 

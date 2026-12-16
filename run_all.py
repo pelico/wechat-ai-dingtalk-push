@@ -203,6 +203,11 @@ def main() -> None:
     sys.path.insert(0, str(ROOT / "bridge"))
     import app as bridge_app  # noqa: E402  导入即完成 messages.json 加载
 
+    # 优雅停止：/api/shutdown 先落盘，再通过 hook 置位 stop_event 让采集循环
+    # 在下一轮 sleep 返回时退出（不硬杀，水位只会在交付成功后提交）。
+    stop_event = threading.Event()
+    bridge_app.set_shutdown_hook(stop_event.set)
+
     config = uvicorn.Config(bridge_app.app, host=BRIDGE_HOST, port=BRIDGE_PORT,
                             log_level="warning", access_log=False)
     server = uvicorn.Server(config)
@@ -237,8 +242,15 @@ def main() -> None:
     try:
         hc.run_loop(db, state, deliver=deliver, config_fn=bridge_app.config_public,
                     sessions_fn=deliver_sessions if hc.SESSION_DISCOVERY else None,
-                    dry_run=args.dry_run, once=args.once, force_full=args.force_full)
+                    dry_run=args.dry_run, once=args.once, force_full=args.force_full,
+                    stop_event=stop_event)
     finally:
+        # 正常退出：先停 pusher worker 并落盘消息/投递缓冲，再关 Web。
+        # 顺序不能反——flush 里的 _persist 需要进程还活着。
+        try:
+            bridge_app.shutdown()
+        except Exception:
+            pass
         server.should_exit = True
         web.join(timeout=5)
         print("[info] 桥服务已关闭")

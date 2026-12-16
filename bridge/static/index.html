@@ -232,8 +232,29 @@ async function api(path, opts) {
     askToken();
     throw new Error('unauthorized');
   }
+  if (r.status === 304) return null;   // 内容未变化：服务端已按 ETag 短路
   if (!r.ok) throw new Error('HTTP ' + r.status);
   return r.json();
+}
+// 带 ETag 的条件请求：返回 { body, etag, unchanged }。unchanged=true 表示 304，
+// 调用方应沿用上一次的数据（不重建 DOM）。etag 供下次 If-None-Match 使用。
+const _etags = {};
+async function apiCond(path, opts) {
+  const h = authHeaders();
+  const prev = _etags[path];
+  if (prev) h['If-None-Match'] = prev;
+  const r = await fetch(path, Object.assign({ headers: h }, opts || {}));
+  if (r.status === 401) {
+    token = '';
+    localStorage.removeItem('bridge_token');
+    askToken();
+    throw new Error('unauthorized');
+  }
+  if (r.status === 304) return { unchanged: true, body: null };
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const etag = r.headers.get('ETag');
+  if (etag) _etags[path] = etag;
+  return { unchanged: false, body: await r.json() };
 }
 function askToken() {
   const t = prompt('桥服务已启用鉴权，请输入 BRIDGE_TOKEN：');
@@ -241,34 +262,48 @@ function askToken() {
 }
 
 // ---------- 拉取与渲染 ----------
+let loadSeq = 0, loading = false;   // 防重入：慢请求超过轮询间隔时不叠加，旧响应不覆盖新响应
 async function load() {
+  const my = ++loadSeq;
+  if (loading) return;   // 已有在途请求：本次轮询直接跳过，等它返回
+  loading = true;
   try {
-    const [d, s, ch] = await Promise.all([
-      api(`/api/messages?limit=${pageSize}&offset=0` +
+    // 条件请求：messages/chats 未变化时服务端回 304，省掉序列化/解析与 DOM 重建；
+    // stats 保持普通心跳（它还承载采集器时钟校准，需每轮拿到 server_now）。
+    const mPath = `/api/messages?limit=${pageSize}&offset=0` +
           `&chat=${encodeURIComponent(chat)}&type=${encodeURIComponent(type)}` +
-          (q ? `&q=${encodeURIComponent(q)}` : '')),
-      api('/api/stats'),
-      api('/api/chats'),
+          (q ? `&q=${encodeURIComponent(q)}` : '');
+    const cPath = '/api/chats';
+    const [mr, s, ch] = await Promise.all([
+      apiCond(mPath), api('/api/stats'), apiCond(cPath),
     ]);
-    chatsData = ch.chats || [];
-    const prevMax = maxRecv;
-    msgs = d.messages || [];
-    lastTotal = d.total || 0;
-    maxRecv = msgs.reduce((a, m) => Math.max(a, m.received_at || 0), prevMax);
-    // 首屏（prevMax 为 0）：把已读位置直接推到最新，历史消息不标"新"不闪框
-    if (!prevMax && maxRecv) ackedRecv = maxRecv;
-    // 新消息：本轮结果里 received_at 超过上一轮最大值的（首屏不闪烁，不提示音）
-    const fresh = prevMax ? msgs.filter(m => (m.received_at || 0) > prevMax).length : 0;
-    if (fresh) {
-      newCount += fresh;
-      if (soundOn) beep();
+    if (my !== loadSeq) return;   // 期间又发了新请求（如切会话）：丢弃本次过期结果
+    if (ch && !ch.unchanged) {
+      chatsData = ch.body.chats || [];
+    } else if (ch && ch.unchanged) {
+      // 会话列表没变，保留现有 chatsData
     }
-    document.title = newCount > 0 ? `(${newCount}) 微信只读桥` : '微信只读桥 · 消息面板';
+    if (mr && !mr.unchanged) {
+      const d = mr.body;
+      const prevMax = maxRecv;
+      msgs = d.messages || [];
+      lastTotal = d.total || 0;
+      maxRecv = msgs.reduce((a, m) => Math.max(a, m.received_at || 0), prevMax);
+      // 首屏（prevMax 为 0）：把已读位置直接推到最新，历史消息不标"新"不闪框
+      if (!prevMax && maxRecv) ackedRecv = maxRecv;
+      // 新消息：本轮结果里 received_at 超过上一轮最大值的（首屏不闪烁，不提示音）
+      const fresh = prevMax ? msgs.filter(m => (m.received_at || 0) > prevMax).length : 0;
+      if (fresh) {
+        newCount += fresh;
+        if (soundOn) beep();
+      }
+      document.title = newCount > 0 ? `(${newCount}) 微信只读桥` : '微信只读桥 · 消息面板';
+      render();
+    }
     typeCounts = s.type_counts || {};
     renderChats();
     renderChips();
-    renderStats(s, d.total);
-    render();
+    renderStats(s, lastTotal);
     $('status').textContent = '已连接';
     $('status').className = 'badge';
   } catch (e) {
@@ -276,6 +311,8 @@ async function load() {
       $('status').textContent = '连接失败';
       $('status').className = 'badge off';
     }
+  } finally {
+    if (my === loadSeq) loading = false;
   }
 }
 function esc(s) { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }

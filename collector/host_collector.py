@@ -482,7 +482,7 @@ def _restore_state(state: dict[str, Any], snap: dict[str, Any]) -> None:
 def run_loop(db, state: dict[str, Any], deliver, *,
              dry_run: bool = False, once: bool = False,
              force_full: bool = False, config_fn=None,
-             sessions_fn=None) -> None:
+             sessions_fn=None, stop_event=None) -> None:
     """采集主循环（可复用：HTTP 推送模式与一体化直存模式共用）。
 
     deliver(msgs) -> bool：交付函数。HTTP 模式传 push()，一体化模式传
@@ -494,6 +494,10 @@ def run_loop(db, state: dict[str, Any], deliver, *,
     sessions_fn(meta, status) -> None：每轮上报会话元数据（会话发现，供面板
     勾选白名单）+ 采集器运行状态（真心跳、密钥提取统计）；失败仅告警，
     不影响消息采集。SESSION_DISCOVERY=0 可整体关闭。
+
+    stop_event：threading.Event（可选）。一体化模式优雅停止用——置位后本轮
+    sleep 立即返回并退出循环（配合 /api/shutdown 的 flush→hook→set）。不传则
+    行为与改造前完全一致。
 
     失败策略（不静默）：
     - 普通异常：每轮打印完整错误，固定间隔重试；
@@ -542,6 +546,9 @@ def run_loop(db, state: dict[str, Any], deliver, *,
                 raise SystemExit(
                     "[error] 账号持续被切换，已停止采集。"
                     "请设置 WECHAT_ACCOUNT=<账号目录名> 固定账号后重启。")
+            if stop_event is not None and stop_event.wait(delay):
+                print("[info] 收到停止信号，采集循环退出", flush=True)
+                break
             time.sleep(delay)
             continue
         account_mismatch = 0
@@ -579,6 +586,9 @@ def run_loop(db, state: dict[str, Any], deliver, *,
                         print("[warn] 配置从未拉到，白名单未知；本轮跳过采集"
                               "（避免退化成采集全部会话）", file=sys.stderr)
                         if once:
+                            break
+                        if stop_event is not None and stop_event.wait(delay):
+                            print("[info] 收到停止信号，采集循环退出", flush=True)
                             break
                         time.sleep(delay)
                         continue
@@ -670,6 +680,9 @@ def run_loop(db, state: dict[str, Any], deliver, *,
             else:
                 print(f"[error] 采集异常: {e}", file=sys.stderr)
         if once:
+            break
+        if stop_event is not None and stop_event.wait(delay):
+            print("[info] 收到停止信号，采集循环退出", flush=True)
             break
         time.sleep(delay)
 

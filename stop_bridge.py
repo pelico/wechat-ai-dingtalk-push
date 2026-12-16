@@ -14,6 +14,7 @@ import ctypes
 import json
 import os
 import subprocess
+import time
 import urllib.error
 import urllib.request
 
@@ -72,6 +73,24 @@ def _pids_on_port() -> list[int]:
     return pids
 
 
+def _graceful_shutdown(token: str = "") -> bool:
+    """先走优雅停止：POST /api/shutdown（服务端会先落盘消息 + 持久化投递缓冲，
+    再让采集循环退出）。成功返回 True；失败/超时返回 False，调用方回退 taskkill。
+
+    token：可选 Bearer（本机回环通常无鉴权，留空即可；设了 BRIDGE_TOKEN 时从
+    桥的数据目录读，或由环境变量传入）。
+    """
+    try:
+        req = urllib.request.Request(f"{BASE}/api/shutdown", data=b"{}", method="POST")
+        req.add_header("Content-Type", "application/json")
+        if token:
+            req.add_header("Authorization", f"Bearer {token}")
+        with urllib.request.urlopen(req, timeout=3) as r:
+            return r.status == 200
+    except (urllib.error.URLError, OSError, ValueError):
+        return False
+
+
 def main() -> int:
     global QUIET
     ap = argparse.ArgumentParser(description="微信只读桥 · 一键停止")
@@ -98,6 +117,16 @@ def main() -> int:
         if r != 6:
             return 0
 
+    # 优先优雅停止：让服务自己落盘 + 退出（避免强杀丢掉最后几秒的消息与投递缓冲）
+    if _graceful_shutdown():
+        # 给进程一点时间收尾退出（采集循环下轮 sleep 返回 + web 关闭）
+        for _ in range(30):
+            if not _pids_on_port():
+                _msg("微信只读桥", f"已停止（PID {', '.join(map(str, pids))}，数据已安全落盘）。", 0x40)
+                return 0
+            time.sleep(0.2)
+
+    # 优雅停止失败或超时：回退到强制结束（原有行为）
     failed: list[str] = []
     for pid in pids:
         code, out = _run(["taskkill", "/PID", str(pid), "/T", "/F"])
