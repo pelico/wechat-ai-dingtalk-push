@@ -280,8 +280,6 @@ _self_wxid: str = ""
 _account_tag: str = ""            # 账号指纹（wxid 后 4 位），source / source_id 用
 _last_sessions_meta: list[dict[str, Any]] = []  # 上一轮全量会话快照（会话发现用）
 _nick_poll = 0
-# 最近一次成功从桥拉到的白名单：拉取失败时沿用，避免退化成「全部会话」
-_last_good_wl: list[str] | None = None
 
 
 def account_tag(db) -> str:
@@ -351,11 +349,12 @@ def collect_once(db, state: dict[str, Any], *, full_sweep: bool,
                  whitelist: list[str] | None = None) -> list[dict[str, Any]]:
     """只读拉取各会话新消息（按 sort_seq 水位）。
 
-    whitelist：面板配置热重载的会话白名单（空列表 = 全部）；None 时退回
-    COLLECT_CHATS 环境变量。预筛：session.db 的 last_timestamp 没变的会话
-    直接跳过消息查询，500 个会话不再每轮全查。全量扫描每 FULL_SWEEP_EVERY
-    轮兜底一次，防止极端情况下 session 表字段异常导致漏读。last_time 为空
-    的会话永不跳过（宁可多查不可漏读）。
+    whitelist：**采集级**白名单，仅来自 COLLECT_CHATS 环境变量（部署级
+    显式门控，默认空 = 全部会话）。面板的推送白名单不再传入这里——
+    它只在桥入库时决定是否推送 familysql（推送开关语义）。预筛：session.db
+    的 last_timestamp 没变的会话直接跳过消息查询，500 个会话不再每轮全查。
+    全量扫描每 FULL_SWEEP_EVERY 轮兜底一次，防止极端情况下 session 表字段
+    异常导致漏读。last_time 为空的会话永不跳过（宁可多查不可漏读）。
     """
     wl = ALLOW_CHATS if whitelist is None else set(whitelist)
     out: list[dict[str, Any]] = []
@@ -488,8 +487,8 @@ def run_loop(db, state: dict[str, Any], deliver, *,
     deliver(msgs) -> bool：交付函数。HTTP 模式传 push()，一体化模式传
     桥的 ingest_messages 包装；返回 False 视为失败，水位回滚下轮重推。
 
-    config_fn() -> dict|None：每轮向桥拉取运行配置（面板 /api/config 可改
-    会话白名单，保存即热重载）；拉取失败沿用 COLLECT_CHATS 环境变量。
+    config_fn() -> dict|None：每轮向桥拉取运行配置（仅用于 poll_interval
+    热重载；面板白名单已改为推送开关语义，在桥入库时判定，不再过滤采集）。
 
     sessions_fn(meta, status) -> None：每轮上报会话元数据（会话发现，供面板
     勾选白名单）+ 采集器运行状态（真心跳、密钥提取统计）；失败仅告警，
@@ -508,7 +507,6 @@ def run_loop(db, state: dict[str, Any], deliver, *,
     poll = 0
     consec_key_fail = 0
     account_mismatch = 0
-    global _last_good_wl
     expected_account = getattr(db, "account", "") or ""
     if expected_account:
         # 水位按账号隔离。state.json 在用户目录、与账号无关：换号登录后，上一个号留下的
@@ -558,14 +556,13 @@ def run_loop(db, state: dict[str, Any], deliver, *,
         before = None   # 本轮水位快照：未成功提交前一律可回滚
         try:
             full_sweep = force_full or (poll % FULL_SWEEP_EVERY == 0)
-            wl = None
+            # 白名单语义 v2（推送开关）：白名单只决定「是否推送 familysql」，
+            # 不再过滤采集——未勾选的会话照常采集进面板，推送门在桥入库时判定
+            # （app._init_delivery）。采集级白名单只剩 COLLECT_CHATS 环境变量
+            # （部署级显式门控）。这里只保留 poll_interval 热重载。
             if config_fn is not None:
                 try:
                     cfg = config_fn() or {}
-                    raw_wl = cfg.get("whitelist")
-                    if isinstance(raw_wl, list):
-                        wl = [str(x).strip() for x in raw_wl if str(x).strip()]
-                        _last_good_wl = wl
                     # 轮询间隔热重载（面板可调，5-600）；无效值沿用环境变量
                     # 下限 5 秒是安全边界：库有变动时每轮要重建约 30MB 快照，
                     # 再小会与微信自身写盘抢 I/O
@@ -576,26 +573,7 @@ def run_loop(db, state: dict[str, Any], deliver, *,
                     except (TypeError, ValueError):
                         pass
                 except Exception:
-                    wl = None
-                if wl is None:
-                    # 拉配置失败不能退化成「全部会话」——那等于把没勾选的会话
-                    # 连同历史一起推出去。优先沿用上次成功的白名单。
-                    if _last_good_wl is not None:
-                        wl = _last_good_wl
-                        print(f"[warn] 配置拉取失败，沿用上次白名单（{len(wl)} 项）",
-                              file=sys.stderr)
-                    else:
-                        print("[warn] 配置从未拉到，白名单未知；本轮跳过采集"
-                              "（避免退化成采集全部会话）", file=sys.stderr)
-                        if once:
-                            break
-                        if stop_event is not None:
-                            if stop_event.wait(delay):
-                                print("[info] 收到停止信号，采集循环退出", flush=True)
-                                break
-                        else:
-                            time.sleep(delay)
-                        continue
+                    pass  # 配置拉取失败只影响间隔热重载，不影响采集
             # 快照：collect_once 会就地推进水位，推送失败 / dry-run 时整体回滚，
             # 保证「不丢消息」语义——成功才提交，失败下轮重推。
             # 用浅快照替代 deepcopy：state 是两层扁平结构，浅拷贝两个子 dict 即等价。
@@ -611,7 +589,7 @@ def run_loop(db, state: dict[str, Any], deliver, *,
                         print(f"[info] 重试 {n_fix} 个上次合并失败的快照", flush=True)
                 except Exception:
                     pass
-            msgs = collect_once(db, state, full_sweep=full_sweep, whitelist=wl)
+            msgs = collect_once(db, state, full_sweep=full_sweep)
             consec_key_fail = 0
             # 真心跳 + 会话发现：每轮上报运行状态与全量会话元数据（无消息内容），
             # 失败不打断采集
@@ -733,7 +711,8 @@ def main() -> None:
     print(f"[info] 状态文件: {STATE_PATH}")
     print(f"[info] 桥服务: {BRIDGE_URL}" + ("（Bearer 鉴权已启用）" if BRIDGE_TOKEN else "（未设 BRIDGE_TOKEN，请确保仅回环访问）"))
     if ALLOW_CHATS:
-        print(f"[info] 会话白名单: {len(ALLOW_CHATS)} 个（面板 /api/config 保存即热重载）")
+        print(f"[info] 采集白名单（COLLECT_CHATS 环境变量）: {len(ALLOW_CHATS)} 个；"
+              f"面板白名单为推送开关（不勾的会话照常采集，只是不推送）")
     print("[info] 只读模式：仅调用 wechatauto.db 读库 API")
 
     db = build_db()

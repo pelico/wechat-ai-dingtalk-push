@@ -118,10 +118,10 @@
 <div class="overlay" id="settings" hidden>
   <div class="modal">
     <h2>设置</h2>
-    <div class="hint">保存即热重载：白名单由采集器每轮拉取生效；familysql 参数立即生效（与 master 管理台同构）。</div>
+    <div class="hint">保存即生效：推送白名单对下一条入库消息生效（已入库消息不变）；familysql 参数立即生效（与 master 管理台同构）。</div>
     <fieldset>
-      <legend>会话白名单（勾选 = 采集并推送）</legend>
-      <div class="hint">列表为发现到的全部会话（仅会话名与活跃时间，不含消息内容）。勾选的会话持续采集推送；全部不勾 = 收全部。保存即热重载，下一轮生效。</div>
+      <legend>推送白名单（勾选 = 推送 familysql）</legend>
+      <div class="hint">所有会话照常采集并显示在面板；勾选的会话才推送 familysql，不勾 = 只进面板不推送。空名单 = 全部推送。</div>
       <input type="text" id="wlSearch" placeholder="搜索会话名 / wxid…" oninput="wlFilter()">
       <div style="display:flex;gap:6px;align-items:center;margin:6px 0;flex-wrap:wrap">
         <span class="chip wl-m active" data-m="" onclick="setWlMode(this)">全部</span>
@@ -191,7 +191,7 @@
       <input type="search" id="chatSearch" placeholder="搜索会话名 / wxid…" oninput="renderChats()">
       <div class="side-chips">
         <span class="chip active" data-cf="" onclick="setChatFilter(this)">全部</span>
-        <span class="chip" data-cf="pool" onclick="setChatFilter(this)">只看已入池</span>
+        <span class="chip" data-cf="pool" onclick="setChatFilter(this)">只看已勾选</span>
       </div>
     </div>
     <div class="chat-item active" data-chat="" onclick="setChat('')"><span class="name">全部</span><span class="count" id="all-count">0</span></div>
@@ -406,15 +406,15 @@ function fmtDay(ts) {
 }
 
 let lastChatsHtml = '';   // 侧栏内容签名（无变化不重建 DOM，避免 hover/滚动被打断）
-let chatFilter = '';      // '' = 全部会话；'pool' = 只看已入池（勾选采集）的会话
+let chatFilter = '';      // '' = 全部会话；'pool' = 只看已勾选（推送 familysql）的会话
 function renderChats() {
   // 左侧会话列表固定展示全量会话（服务端按最近活跃倒序），
   // 不随右侧消息筛选变化——点任何会话都能直接切换，无需先点回「全部」。
-  // 会话一多（主号几十上百个），加搜索 + 「只看已入池」两个缩小范围的手段。
+  // 会话一多（主号几十上百个），加搜索 + 「只看已勾选」两个缩小范围的手段。
   const box = $('chats');
   const kw = ($('chatSearch').value || '').trim().toLowerCase();
   const poolN = chatsData.filter(c => c.whitelisted).length;
-  $('poolStat').textContent = `入池 ${poolN}/${chatsData.length}`;
+  $('poolStat').textContent = `推送 ${poolN}/${chatsData.length}`;
   const list = chatsData.filter(c =>
     (!chatFilter || c.whitelisted) &&
     (!kw || String(c.name || '').toLowerCase().includes(kw) ||
@@ -440,7 +440,7 @@ function renderChats() {
     const label = c.count ? String(c.count) : (c.whitelisted ? '' : '·');
     el.innerHTML = `<span class="name">${esc(c.name)}</span>` +
       `<span class="count" ${c.whitelisted ? '' : 'style="color:#c9ccd4"'}>${esc(label)}</span>`;
-    el.title = `${c.name}（${c.chat_id}）` + (c.whitelisted ? '' : ' · 未入池，去设置勾选');
+    el.title = `${c.name}（${c.chat_id}）` + (c.whitelisted ? '' : ' · 未勾选推送（仅面板显示）');
     el.onclick = () => setChat(c.chat_id);
     box.appendChild(el);
   }
@@ -784,7 +784,7 @@ async function openSettings() {
       }
       const el = document.createElement('label');
       el.className = 'check';
-      // 归属提示：勾了白名单才会采集，采到之后按这里的端投递
+      // 归属提示：勾选 = 推送 familysql；未勾选的会话照常采集显示，只是不推送
       const rt = (cfg.familysql_enabled && (c.route || []).length)
         ? `<span class="tag route-to">→ ${esc((c.route || []).join('、'))}</span>` : '';
       el.innerHTML = `<input type="checkbox" value="${esc(c.chat_id)}"${checked ? ' checked' : ''}>` +
@@ -935,7 +935,7 @@ async function saveSettings() {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });
-    if (r.ok) { toast('已保存（白名单采集器下一轮生效）'); closeSettings(); load(); }
+    if (r.ok) { toast('已保存（对下一条新消息生效）'); closeSettings(); load(); }
   } catch (e) { toast('保存失败: ' + e.message, false); }
 }
 async function testFamilysql() {

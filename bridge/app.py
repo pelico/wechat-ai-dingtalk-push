@@ -425,9 +425,21 @@ def config_public() -> dict[str, Any]:
 
 
 def _init_delivery(m: dict[str, Any], key: str) -> None:
-    """入库即决定投递路径：已配置 → 按会话分流入缓冲（pending）；否则仅记录（off）。"""
+    """入库即决定投递路径：已配置 → 按会话分流入缓冲（pending）；否则仅记录（off）。
+
+    白名单语义 v2（推送开关）：名单非空时只有勾选的会话推送 familysql，
+    未勾选的照常进面板、标记 skipped（与采集解耦——采集器不再按白名单过滤）；
+    空名单 = 全部推送。勾选/取消对下一条入库消息生效，已入库消息不变。
+    """
     if not fs_pusher.configured():
         m["delivery"] = {"familysql": "off", "detail": "familysql 未配置或未启用"}
+        return
+    wl = {str(x).strip()
+          for x in (fs.load_config_cached(DATA_DIR).get("whitelist") or [])
+          if str(x).strip()}
+    if wl and m.get("user") not in wl and m.get("user_name") not in wl:
+        # 推送白名单未勾选：消息只进面板，不推送（username 或显示名命中都算）
+        m["delivery"] = {"familysql": "skipped", "detail": "未勾选推送（仅面板）"}
         return
     item = fs.build_inbox_item(m)
     if item is None:
