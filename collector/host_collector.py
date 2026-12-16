@@ -601,6 +601,17 @@ def run_loop(db, state: dict[str, Any], deliver, *,
                     "last_key_read_at": _KEY_LAST_AT,
                     "round": poll,
                 }
+                # 密钥缓存快照：有效密钥数/总库数 + 缓存文件修改时间。
+                # 缓存时间 = 最近一次密钥被（重）写入的时刻——比「加载次数」
+                # 更直观：微信重登产生新密钥后这里会变新，否则保持旧值。
+                try:
+                    kf = getattr(db, "keys_file", "")
+                    if kf and os.path.exists(kf):
+                        status["key_cache_at"] = int(os.path.getmtime(kf))
+                    status["key_ok"] = len(getattr(db, "_keys", {}) or {})
+                    status["key_total"] = len(getattr(db, "_db_files", []) or [])
+                except Exception:
+                    pass
                 try:
                     sessions_fn(_last_sessions_meta, status)
                 except Exception as e:

@@ -498,20 +498,26 @@ function renderStats(s, windowTotal) {
   hbPoll = s.poll_interval || 30;
   hbAnchor = s.last_seen_at || s.last_ingest_at || 0;
   renderHb();
-  // 密钥加载统计（每次采集器进程启动 +1）
+  // 密钥统计：有效密钥数/总库数 + 缓存「存活」时长（缓存文件修改时间）
   const kc = $('keyChip');
-  if (s.key_reads == null) { kc.hidden = true; }
+  if (s.key_cache_at == null) { kc.hidden = true; }
   else {
     kc.hidden = false;
     kc.className = 'badge off';
-    const lr = s.last_key_read_at ? fmtTime(s.last_key_read_at) : '';
-    kc.textContent = `密钥加载 ${s.key_reads} 次（进程启动）` + (lr ? ` · 最近 ${lr}` : '');
-    kc.title = (s.collector_started_at ? `采集器本次启动：${fmtTime(s.collector_started_at)}\n\n` : '') +
-      '密钥加载只在采集器启动时进行一次：\n' +
-      '1. 先读本地缓存的密钥文件，每个密钥都经数据库页校验，失效的自动丢弃；\n' +
-      '2. 校验后仍缺失的库，才从微信进程内存只读提取一次；\n' +
-      '3. 之后整个进程都用这套密钥，不再重复加载。\n' +
-      '此数持续增长 = 采集器在反复重启（微信重登后重启一次属正常）。';
+    const days = Math.floor((Date.now() / 1000 - s.key_cache_at) / 86400);
+    const cnt = (s.key_ok != null && s.key_total != null) ? `${s.key_ok}/${s.key_total} · ` : '';
+    kc.textContent = `密钥 ${cnt}` +
+      (days >= 1 ? `已缓存 ${days} 天` : `缓存更新于 ${fmtTime(s.key_cache_at)}`);
+    kc.title = `密钥缓存更新：${fmtTime(s.key_cache_at)}\n` +
+      `有效密钥 ${s.key_ok != null ? s.key_ok : '?'} / 数据库共 ${s.key_total != null ? s.key_total : '?'} 个` +
+      `（缺失的多为支付/视频号等外围库，不影响采集）\n\n` +
+      `密钥加载只在采集器启动时进行一次：\n` +
+      `1. 先读这份本地缓存，每个密钥都经数据库页校验，失效的自动丢弃；\n` +
+      `2. 校验后仍缺失的库，才从微信进程内存只读提取一次；\n` +
+      `3. 之后整个进程都用这套密钥。\n\n` +
+      `微信重新登录后重启采集器，缓存时间会变新；一直不变说明密钥持续有效。\n` +
+      `本次进程已加载 ${s.key_reads != null ? s.key_reads : '?'} 次` +
+      (s.collector_started_at ? `（启动于 ${fmtTime(s.collector_started_at)}）` : '');
   }
   // familysql 投递链路状态（与 master 管理台同语义）
   const fsChip = $('fsChip'), flushBtn = $('flushBtn');

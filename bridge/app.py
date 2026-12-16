@@ -629,6 +629,9 @@ def stats(authorization: str | None = Header(default=None)) -> dict[str, Any]:
         "status_report_at": _last_status_at,
         "key_reads": _collector_status.get("key_reads"),
         "last_key_read_at": _collector_status.get("last_key_read_at"),
+        "key_cache_at": _collector_status.get("key_cache_at"),
+        "key_ok": _collector_status.get("key_ok"),
+        "key_total": _collector_status.get("key_total"),
         "collector_started_at": _collector_status.get("started_at"),
         # familysql 投递链路（对齐 master /api/status 的语义）
         "fs_configured": fs_pusher.configured(),
